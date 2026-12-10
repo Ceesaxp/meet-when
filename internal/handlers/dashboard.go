@@ -258,12 +258,7 @@ func (h *DashboardHandler) RefreshCalendarSync(w http.ResponseWriter, r *http.Re
 
 	connectionID := r.PathValue("id")
 
-	// Re-enumerate calendars first so newly added provider calendars surface.
-	if _, err := h.handlers.services.Calendar.RefreshConnectionCalendarList(r.Context(), host.Host.ID, connectionID); err != nil {
-		log.Printf("[CALENDAR] re-list failed for %s: %v", connectionID, err)
-	}
-
-	err := h.handlers.services.Calendar.RefreshCalendarSync(r.Context(), host.Host.ID, connectionID)
+	err := h.handlers.services.Calendar.RefreshConnection(r.Context(), host.Host.ID, connectionID)
 
 	if r.Header.Get("HX-Request") == "true" {
 		conn, calErr := h.handlers.services.Calendar.GetCalendar(r.Context(), connectionID)
