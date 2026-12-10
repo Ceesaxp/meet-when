@@ -207,11 +207,31 @@ func (s *CalendarSyncService) syncCalendar(ctx context.Context, conn *models.Cal
 	s.resetTransientFailures(conn.ID)
 
 	// Detect transition to failed state: send one-time email notification
-	if err != nil && previousStatus != models.CalendarSyncStatusFailed {
+	if err != nil && becameFailed(conn, previousStatus, err) {
 		s.notifySyncFailure(ctx, conn, err)
 	}
 
 	return err
+}
+
+// becameFailed reports whether syncErr is a new failure for conn, whose
+// status before this cycle was previousStatus, so the host should be told.
+// A Google access failure is new unless conn was already access-blocked: a
+// connection failed for another reason (e.g. an outage alert) still gets the
+// access email. Any other failure is new only if conn was not failed.
+func becameFailed(conn *models.CalendarConnection, previousStatus models.CalendarSyncStatus, syncErr error) bool {
+	if isGoogleAccessFailure(conn, syncErr) {
+		return !CalendarAccessNotGranted(conn)
+	}
+	return previousStatus != models.CalendarSyncStatusFailed
+}
+
+// isGoogleAccessFailure reports whether syncErr means MeetWhen cannot read
+// the calendars of conn, a Google connection: the grant lacks calendar read
+// access or the account lists no calendars.
+func isGoogleAccessFailure(conn *models.CalendarConnection, syncErr error) bool {
+	return conn.Provider == models.CalendarProviderGoogle &&
+		(errors.Is(syncErr, ErrCalendarScope) || errors.Is(syncErr, ErrCalendarNoCalendars))
 }
 
 // handleTransientFailure counts a transient failure and, once the
@@ -235,15 +255,21 @@ func (s *CalendarSyncService) handleTransientFailure(ctx context.Context, conn *
 }
 
 // handleScopeFailure marks a connection whose grant lacks calendar read
-// access failed, notifies the host once (gated on the status loaded from the
-// DB this cycle, so restarts do not re-send) and pauses re-listing it for
+// access failed, notifies the host once and pauses re-listing it for
 // scopeRelistBackoff.
+//
+// The email is gated on the row loaded from the DB this cycle: it is sent
+// when the connection becomes access-blocked (including from another failure,
+// e.g. an outage alert) and not when it already was, so repeated cycles and
+// restarts do not re-send. A manual Refresh that hit the same 403 has already
+// written the access-not-granted status (the dashboard banner shows at once),
+// so the following cycle sends no email; that is accepted.
 func (s *CalendarSyncService) handleScopeFailure(ctx context.Context, conn *models.CalendarConnection, err error) {
 	log.Printf("[CALENDAR_SYNC] calendar access not granted for connection %s, pausing re-list for %v: %v", conn.ID, s.scopeRelistBackoff, err)
 	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, ScopeNotGrantedMessage); uerr != nil {
 		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after scope error: %v", conn.ID, uerr)
 	}
-	if conn.SyncStatus != models.CalendarSyncStatusFailed {
+	if !CalendarAccessNotGranted(conn) {
 		s.notifyAccessNotGranted(ctx, conn)
 	}
 	s.mu.Lock()
@@ -346,8 +372,7 @@ func (s *CalendarSyncService) scopeBlocked(connectionID string) bool {
 // the access-not-granted email; other failures get the generic sync-failed
 // one.
 func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models.CalendarConnection, syncErr error) {
-	accessErr := errors.Is(syncErr, ErrCalendarScope) || errors.Is(syncErr, ErrCalendarNoCalendars)
-	if accessErr && cal.Provider == models.CalendarProviderGoogle {
+	if isGoogleAccessFailure(cal, syncErr) {
 		s.notifyAccessNotGranted(ctx, cal)
 		return
 	}

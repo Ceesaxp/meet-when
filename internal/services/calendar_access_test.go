@@ -260,3 +260,44 @@ func TestSyncAll_ShouldClearScopeBlockWhenConnectionNoLongerFailed(t *testing.T)
 	}
 	h.assertEmails(t, "cycle after reconnect", 1)
 }
+
+func TestReconnectGoogleCalendar_ConnectionNotAccessBlockedShouldBeRejectedWithoutTokenExchange(t *testing.T) {
+	cases := map[string]struct {
+		status models.CalendarSyncStatus
+		msg    string
+	}{
+		"synced":                 {models.CalendarSyncStatusSynced, ""},
+		"failed for an outage":   {models.CalendarSyncStatusFailed, transientOutageMessage(models.CalendarProviderGoogle)},
+		"failed with auth":       {models.CalendarSyncStatusFailed, "Authentication failed. Please reconnect your calendar."},
+		"never synced (unknown)": {models.CalendarSyncStatusUnknown, ""},
+	}
+	for name, tc := range cases {
+		cal, fake, host, conn := reconnectFixture(t, scopeReadAndEvents)
+		if _, err := cal.repos.ProviderCalendar.UpsertFromProvider(context.Background(), conn.ID, "keep@example.com", "Keep", "", true, true); err != nil {
+			t.Fatalf("%s: seed provider calendar: %v", name, err)
+		}
+		if err := cal.repos.Calendar.UpdateSyncStatus(context.Background(), conn.ID, tc.status, tc.msg, nil); err != nil {
+			t.Fatalf("%s: set status: %v", name, err)
+		}
+
+		err := cal.ReconnectGoogleCalendar(context.Background(), host.ID, conn.ID, "code", "http://test/cb")
+
+		if !errors.Is(err, ErrCalendarNotFound) {
+			t.Errorf("%s: want ErrCalendarNotFound, got %v", name, err)
+		}
+		if n := fake.tokenHits.Load(); n != 0 {
+			t.Errorf("%s: want the code not exchanged, got %d token request(s)", name, n)
+		}
+		got := reloadConnection(t, cal, conn.ID)
+		if got.AccessToken != "old-at" || got.RefreshToken != "rt" {
+			t.Errorf("%s: want tokens unchanged, got access=%q refresh=%q", name, got.AccessToken, got.RefreshToken)
+		}
+		if got.SyncStatus != tc.status || got.SyncError != tc.msg {
+			t.Errorf("%s: want status unchanged (%s %q), got %s %q", name, tc.status, tc.msg, got.SyncStatus, got.SyncError)
+		}
+		pcs, _ := cal.repos.ProviderCalendar.GetByConnectionID(context.Background(), conn.ID)
+		if len(pcs) != 1 || pcs[0].ProviderCalendarID != "keep@example.com" {
+			t.Errorf("%s: want provider calendars untouched, got %d", name, len(pcs))
+		}
+	}
+}

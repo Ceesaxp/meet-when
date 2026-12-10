@@ -152,9 +152,15 @@ func (s *CalendarService) oldestAccessBlockedConnection(ctx context.Context, hos
 // re-lists the account's calendars into it and marks it synced. A grant
 // without calendar read access is rejected with ErrCalendarScope and changes
 // nothing. It never creates a connection.
+//
+// Only a connection of hostID for which CalendarAccessNotGranted holds can be
+// repaired; any other is ErrCalendarNotFound, checked before the code is
+// exchanged. A healthy connection must not be repaired: a grant for another
+// Google account would replace its tokens and the re-list would delete its
+// calendars.
 func (s *CalendarService) ReconnectGoogleCalendar(ctx context.Context, hostID, connectionID, code, redirectURI string) error {
 	conn, err := s.repos.Calendar.GetByID(ctx, connectionID)
-	if err != nil || conn == nil || conn.HostID != hostID || conn.Provider != models.CalendarProviderGoogle {
+	if err != nil || conn == nil || conn.HostID != hostID || !CalendarAccessNotGranted(conn) {
 		return ErrCalendarNotFound
 	}
 
@@ -1256,6 +1262,10 @@ func googleAPIError(op string, resp *http.Response) error {
 	return fmt.Errorf("%s request failed (%d): %s", op, resp.StatusCode, string(body))
 }
 
+// googleUsageLimitReasons are the 403 error reasons Google sends when a rate
+// limit or quota is exceeded; all clear with time.
+var googleUsageLimitReasons = []string{"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}
+
 // isGoogleRateLimited reports whether a Google API response is the 403 sent
 // when a usage limit is exceeded, which clears with time.
 func isGoogleRateLimited(status int, body []byte) bool {
@@ -1263,7 +1273,12 @@ func isGoogleRateLimited(status int, body []byte) bool {
 		return false
 	}
 	b := string(body)
-	return strings.Contains(b, "rateLimitExceeded") || strings.Contains(b, "userRateLimitExceeded")
+	for _, reason := range googleUsageLimitReasons {
+		if strings.Contains(b, reason) {
+			return true
+		}
+	}
+	return false
 }
 
 // isGoogleScopeInsufficient reports whether a Google API response is the 403

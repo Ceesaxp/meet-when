@@ -136,6 +136,8 @@ func (h *DashboardHandler) ConnectGoogle(w http.ResponseWriter, r *http.Request)
 
 // ReconnectGoogle starts a Google OAuth round trip that repairs an existing
 // connection of the logged-in host in place instead of adding a new one.
+// Only a connection MeetWhen cannot read calendars from can be repaired; see
+// CalendarService.ReconnectGoogleCalendar.
 func (h *DashboardHandler) ReconnectGoogle(w http.ResponseWriter, r *http.Request) {
 	host := middleware.GetHost(r.Context())
 	if host == nil {
@@ -144,7 +146,7 @@ func (h *DashboardHandler) ReconnectGoogle(w http.ResponseWriter, r *http.Reques
 	}
 
 	conn, err := h.handlers.services.Calendar.GetCalendar(r.Context(), r.PathValue("id"))
-	if err != nil || conn == nil || conn.HostID != host.Host.ID || conn.Provider != models.CalendarProviderGoogle {
+	if err != nil || conn == nil || conn.HostID != host.Host.ID || !services.CalendarAccessNotGranted(conn) {
 		h.handlers.redirect(w, r, "/dashboard/calendars?error="+calendarNotFoundCode)
 		return
 	}

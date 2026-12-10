@@ -178,6 +178,8 @@ func TestGoogleAPICalls_ShouldClassifyErrorResponses(t *testing.T) {
 	}{
 		{"403 rateLimitExceeded", http.StatusForbidden, `{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}`, transient},
 		{"403 userRateLimitExceeded", http.StatusForbidden, `{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"userRateLimitExceeded"}]}}`, transient},
+		{"403 dailyLimitExceeded", http.StatusForbidden, `{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"dailyLimitExceeded"}]}}`, transient},
+		{"403 quotaExceeded", http.StatusForbidden, `{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"quotaExceeded"}]}}`, transient},
 		{"403 scope insufficient", http.StatusForbidden, googleScopeInsufficientBody, scope},
 		{"403 insufficientPermissions", http.StatusForbidden, `{"error":{"errors":[{"reason":"insufficientPermissions"}]}}`, scope},
 		{"401", http.StatusUnauthorized, `{}`, auth},

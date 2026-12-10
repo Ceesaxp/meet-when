@@ -54,6 +54,7 @@ func TestReconnectGoogle_ShouldRedirectOwnConnectionToGoogleWithReconnectState(t
 	defer cleanup()
 	host, _ := seedDashboardCalendarFixture(t, repos)
 	conn := fixtureConnection(t, repos, host)
+	setSyncStatus(t, repos, conn.ID, models.CalendarSyncStatusFailed, services.ScopeNotGrantedMessage)
 	h := createTestHandlers(t, repos)
 
 	w := httptest.NewRecorder()
@@ -73,6 +74,7 @@ func TestReconnectGoogle_ShouldRejectConnectionOfAnotherHost(t *testing.T) {
 	defer cleanup()
 	owner, _ := seedDashboardCalendarFixture(t, repos)
 	conn := fixtureConnection(t, repos, owner)
+	setSyncStatus(t, repos, conn.ID, models.CalendarSyncStatusFailed, services.ScopeNotGrantedMessage)
 	intruder, _ := seedDashboardCalendarFixture(t, repos)
 	h := createTestHandlers(t, repos)
 
@@ -93,6 +95,7 @@ func TestGoogleCallback_ReconnectForAnotherHostsConnectionShouldNotTouchIt(t *te
 	defer cleanup()
 	owner, _ := seedDashboardCalendarFixture(t, repos)
 	conn := fixtureConnection(t, repos, owner)
+	setSyncStatus(t, repos, conn.ID, models.CalendarSyncStatusFailed, services.ScopeNotGrantedMessage)
 	intruder, _ := seedDashboardCalendarFixture(t, repos)
 	h := createTestHandlers(t, repos)
 
@@ -174,5 +177,25 @@ func TestDashboardCalendars_ShouldShowReconnectedFlash(t *testing.T) {
 
 	if !strings.Contains(w.Body.String(), `alert-success`) || !strings.Contains(w.Body.String(), "Google Calendar reconnected") {
 		t.Errorf("want reconnected success flash, body:\n%s", w.Body.String())
+	}
+}
+
+func TestReconnectGoogle_ConnectionNotAccessBlockedShouldRedirectWithError(t *testing.T) {
+	_, repos, cleanup := setupTestDatabase(t)
+	defer cleanup()
+	host, _ := seedDashboardCalendarFixture(t, repos)
+	conn := fixtureConnection(t, repos, host)
+	setSyncStatus(t, repos, conn.ID, models.CalendarSyncStatusSynced, "")
+	h := createTestHandlers(t, repos)
+
+	w := httptest.NewRecorder()
+	h.Dashboard.ReconnectGoogle(w, pathValueRequest(http.MethodGet, "/dashboard/calendars/"+conn.ID+"/reconnect", "id", conn.ID, "", host))
+
+	loc := w.Header().Get("Location")
+	if strings.Contains(loc, "accounts.google.com") {
+		t.Fatalf("must not start OAuth for a healthy connection, got %q", loc)
+	}
+	if loc != "/dashboard/calendars?error=calendar_not_found" {
+		t.Errorf("want redirect to calendars with calendar_not_found, got %d %q", w.Code, loc)
 	}
 }
