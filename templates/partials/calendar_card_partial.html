@@ -53,6 +53,12 @@
     </div>
     {{end}}
 
+    {{if .RefreshNotice}}
+    <div class="calendar-refresh-notice" style="display: flex; margin-bottom: 16px; color: var(--warning);">
+        <span>{{.RefreshNotice}}</span>
+    </div>
+    {{end}}
+
     {{if .Calendar.Calendars}}
     <div class="sub-calendars" style="margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--gray-100);">
         {{range .Calendar.Calendars}}

@@ -44,6 +44,11 @@ func (h *DashboardHandler) Home(w http.ResponseWriter, r *http.Request) {
 	// Get templates count
 	templates, _ := h.handlers.services.Template.GetTemplates(r.Context(), host.Host.ID)
 
+	connections, err := h.handlers.services.Calendar.GetCalendars(r.Context(), host.Host.ID)
+	if err != nil {
+		log.Printf("Error fetching calendars: %v", err)
+	}
+
 	h.handlers.render(w, "dashboard_home.html", PageData{
 		Title:        "Dashboard",
 		Host:         host.Host,
@@ -52,9 +57,10 @@ func (h *DashboardHandler) Home(w http.ResponseWriter, r *http.Request) {
 		PendingCount: len(pending),
 		BaseURL:      h.handlers.cfg.Server.BaseURL,
 		Data: map[string]interface{}{
-			"Bookings":     bookings,
-			"PendingCount": len(pending),
-			"Templates":    templates,
+			"Bookings":              bookings,
+			"PendingCount":          len(pending),
+			"Templates":             templates,
+			"CalendarAccessBlocked": calendarAccessBlockedConnection(connections),
 		},
 	})
 }
@@ -92,13 +98,15 @@ func (h *DashboardHandler) Calendars(w http.ResponseWriter, r *http.Request) {
 		Tenant:       host.Tenant,
 		ActiveNav:    "calendars",
 		PendingCount: h.getPendingCount(r, host.Host.ID),
+		Flash:        calendarsPageFlash(r.URL.Query()),
 		Data: map[string]interface{}{
-			"Calendars":         tree,
-			"Conferencing":      conferencing,
-			"GoogleAuthURL":     googleAuthURL,
-			"ZoomAuthURL":       zoomAuthURL,
-			"Palette":           paletteData,
-			"DefaultCalendarID": derefString(host.Host.DefaultCalendarID),
+			"Calendars":             tree,
+			"Conferencing":          conferencing,
+			"GoogleAuthURL":         googleAuthURL,
+			"ZoomAuthURL":           zoomAuthURL,
+			"Palette":               paletteData,
+			"DefaultCalendarID":     derefString(host.Host.DefaultCalendarID),
+			"CalendarAccessBlocked": calendarAccessBlockedConnection(tree),
 		},
 	})
 }
@@ -124,6 +132,39 @@ func (h *DashboardHandler) ConnectGoogle(w http.ResponseWriter, r *http.Request)
 	authURL := h.handlers.services.Calendar.GetGoogleAuthURL(host.Host.ID)
 	log.Printf("Redirecting to Google auth URL: %s", authURL)
 	http.Redirect(w, r, authURL, http.StatusSeeOther)
+}
+
+// ReconnectGoogle starts a Google OAuth round trip that repairs an existing
+// connection of the logged-in host in place instead of adding a new one.
+// Only a connection MeetWhen cannot read calendars from can be repaired; see
+// CalendarService.ReconnectGoogleCalendar.
+func (h *DashboardHandler) ReconnectGoogle(w http.ResponseWriter, r *http.Request) {
+	host := middleware.GetHost(r.Context())
+	if host == nil {
+		h.handlers.redirect(w, r, "/auth/login")
+		return
+	}
+
+	conn, err := h.handlers.services.Calendar.GetCalendar(r.Context(), r.PathValue("id"))
+	if err != nil || conn == nil || conn.HostID != host.Host.ID || !services.CalendarAccessNotGranted(conn) {
+		h.handlers.redirect(w, r, "/dashboard/calendars?error="+calendarNotFoundCode)
+		return
+	}
+
+	authURL := h.handlers.services.Calendar.GetGoogleAuthURL(reconnectGoogleState(host.Host.ID, conn.ID))
+	http.Redirect(w, r, authURL, http.StatusSeeOther)
+}
+
+// calendarAccessBlockedConnection returns the first connection MeetWhen
+// cannot read calendars from, or nil. The dashboard shows a reconnect banner
+// for it.
+func calendarAccessBlockedConnection(conns []*models.CalendarConnection) *models.CalendarConnection {
+	for _, c := range conns {
+		if services.CalendarAccessNotGranted(c) {
+			return c
+		}
+	}
+	return nil
 }
 
 // ConnectCalDAV handles CalDAV connection form
@@ -202,7 +243,7 @@ func (h *DashboardHandler) DisconnectConferencing(w http.ResponseWriter, r *http
 
 	hostID := host.Host.ID
 	h.handlers.services.AuditLog.Log(r.Context(), host.Tenant.ID, &hostID, "conferencing.disconnected", "conferencing", "",
-		models.JSONMap{"provider": string(provider)}, r.RemoteAddr)
+		models.JSONMap{"provider": string(provider)}, clientIP(r))
 
 	h.handlers.redirect(w, r, "/dashboard/calendars?success=zoom_disconnected")
 }
@@ -219,16 +260,11 @@ func (h *DashboardHandler) RefreshCalendarSync(w http.ResponseWriter, r *http.Re
 
 	connectionID := r.PathValue("id")
 
-	// Re-enumerate calendars first so newly added provider calendars surface.
-	if _, err := h.handlers.services.Calendar.RefreshConnectionCalendarList(r.Context(), host.Host.ID, connectionID); err != nil {
-		log.Printf("[CALENDAR] re-list failed for %s: %v", connectionID, err)
-	}
-
-	err := h.handlers.services.Calendar.RefreshCalendarSync(r.Context(), host.Host.ID, connectionID)
+	err := h.handlers.services.Calendar.RefreshConnection(r.Context(), host.Host.ID, connectionID)
 
 	if r.Header.Get("HX-Request") == "true" {
 		conn, calErr := h.handlers.services.Calendar.GetCalendar(r.Context(), connectionID)
-		if calErr != nil || conn == nil {
+		if calErr != nil || conn == nil || conn.HostID != host.Host.ID {
 			http.Error(w, "Calendar not found", http.StatusNotFound)
 			return
 		}
@@ -238,21 +274,41 @@ func (h *DashboardHandler) RefreshCalendarSync(w http.ResponseWriter, r *http.Re
 		services.AssignColors([]*models.CalendarConnection{conn})
 		services.AssignProviderCalendarColors(conn.Calendars)
 
-		h.handlers.renderPartial(w, "calendar_card_partial.html", map[string]interface{}{
+		data := map[string]interface{}{
 			"Calendar":          conn,
 			"Palette":           paletteData,
 			"DefaultCalendarID": derefString(host.Host.DefaultCalendarID),
-		})
+		}
+		// A transient failure writes no status, so the card would look
+		// unchanged; tell the host why. Scope and other failures show
+		// through the card's sync error.
+		if errors.Is(err, services.ErrCalendarTransient) {
+			data["RefreshNotice"] = refreshUnavailableNotice
+		}
+		h.handlers.renderPartial(w, "calendar_card_partial.html", data)
 		return
 	}
 
 	if err != nil {
 		log.Printf("Calendar sync refresh failed for %s: %v", connectionID, err)
-		h.handlers.redirect(w, r, "/dashboard/calendars?error=sync_failed")
-		return
 	}
+	h.handlers.redirect(w, r, refreshRedirect(err))
+}
 
-	h.handlers.redirect(w, r, "/dashboard/calendars?success=sync_complete")
+const refreshUnavailableNotice = "Couldn't reach your calendar provider just now. Nothing was changed; we'll keep retrying in the background."
+
+// refreshRedirect returns where to send the user after a non-HTMX manual
+// refresh, carrying a code for the outcome.
+func refreshRedirect(err error) string {
+	switch {
+	case err == nil:
+		return "/dashboard/calendars?success=sync_complete"
+	case errors.Is(err, services.ErrCalendarScope):
+		return "/dashboard/calendars?error=" + calendarScopeMissingCode
+	case errors.Is(err, services.ErrCalendarTransient):
+		return "/dashboard/calendars?error=sync_unavailable"
+	}
+	return "/dashboard/calendars?error=sync_failed"
 }
 
 // ToggleSubCalendarPoll toggles whether a provider calendar contributes its

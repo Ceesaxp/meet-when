@@ -507,7 +507,7 @@ func (s *AuthService) RegisterWithGoogle(ctx context.Context, googleID, email, n
 	}
 
 	// Audit log
-	s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.registered", "host", host.ID, nil, "method:google")
+	s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.registered", "host", host.ID, models.JSONMap{"method": "google"}, "")
 
 	return sessionToken, nil
 }
@@ -539,7 +539,7 @@ func (s *AuthService) LoginWithGoogle(ctx context.Context, googleID, email strin
 			return nil, err
 		}
 
-		s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, nil, "method:google")
+		s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, models.JSONMap{"method": "google"}, "")
 
 		return &GoogleLoginResult{
 			SessionToken: sessionToken,
@@ -619,7 +619,7 @@ func (s *AuthService) LoginWithGoogle(ctx context.Context, googleID, email strin
 			return nil, err
 		}
 
-		s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, nil, "method:google")
+		s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, models.JSONMap{"method": "google"}, "")
 
 		return &GoogleLoginResult{
 			SessionToken: sessionToken,
@@ -940,7 +940,7 @@ func (s *AuthService) CompleteOrgSelection(ctx context.Context, input CompleteOr
 	}
 
 	// Audit log
-	s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, nil, "via org selection")
+	s.auditLog.Log(ctx, tenant.ID, &host.ID, "host.login", "host", host.ID, models.JSONMap{"method": "org_selection"}, "")
 
 	return &HostWithTenant{
 		Host:   host,

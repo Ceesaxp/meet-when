@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -165,6 +166,11 @@ func (s *CalendarService) discoverCalDAVHomeSet(ctx context.Context, conn *model
 </D:propfind>`
 
 	ms, err := s.caldavPropfind(ctx, conn, caldavURL, "0", body)
+	if errors.Is(err, ErrCalendarTransient) {
+		// An outage says nothing about the URL; falling back could replace
+		// the real calendars with the connection URL.
+		return "", err
+	}
 	if err != nil {
 		// On PROPFIND failure assume the supplied URL is already a calendar URL.
 		return caldavURL, nil
@@ -185,7 +191,11 @@ func (s *CalendarService) discoverCalDAVHomeSet(ctx context.Context, conn *model
 			}
 			if ps.Prop.CurrentUserPrincipal != nil && ps.Prop.CurrentUserPrincipal.Href != "" {
 				principalURL := resolveHref(base, ps.Prop.CurrentUserPrincipal.Href)
-				if home, err := s.calendarHomeSetForPrincipal(ctx, conn, principalURL); err == nil && home != "" {
+				home, err := s.calendarHomeSetForPrincipal(ctx, conn, principalURL)
+				if errors.Is(err, ErrCalendarTransient) {
+					return "", err
+				}
+				if err == nil && home != "" {
 					return home, nil
 				}
 			}
@@ -237,9 +247,9 @@ func (s *CalendarService) caldavPropfind(ctx context.Context, conn *models.Calen
 	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
 	req.Header.Set("Depth", depth)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, providerTransportError("PROPFIND", err)
 	}
 	defer func() {
 		if cerr := resp.Body.Close(); cerr != nil {
@@ -249,6 +259,9 @@ func (s *CalendarService) caldavPropfind(ctx context.Context, conn *models.Calen
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrCalendarAuth
+	}
+	if err := providerTransientStatusError("PROPFIND", resp.StatusCode); err != nil {
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)

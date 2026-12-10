@@ -1,0 +1,17 @@
+{{define "calendar_access_banner.html"}}
+{{/* Rendered with a *models.CalendarConnection that cannot read calendars, or nil. */}}
+{{if .}}
+<div class="alert alert-error" id="calendar-access-banner" role="alert">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="10"/>
+        <line x1="12" y1="8" x2="12" y2="12"/>
+        <line x1="12" y1="16" x2="12.01" y2="16"/>
+    </svg>
+    <div style="flex: 1;">
+        <strong>MeetWhen can't see your Google Calendar.</strong>
+        Google gave us permission to add events but not to see your calendars, so your booking page may offer times that clash with your existing events. Reconnect and leave every permission ticked on Google's consent screen.
+    </div>
+    <a href="/dashboard/calendars/{{.ID}}/reconnect" class="btn btn-primary" style="flex-shrink: 0;">Reconnect Google Calendar</a>
+</div>
+{{end}}
+{{end}}

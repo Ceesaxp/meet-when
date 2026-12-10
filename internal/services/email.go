@@ -907,6 +907,47 @@ Meet When`,
 	}()
 }
 
+// SendCalendarAccessNotGranted tells the host that their Google grant does
+// not let MeetWhen read their calendars.
+func (s *EmailService) SendCalendarAccessNotGranted(ctx context.Context, host *models.Host, calendarName string) {
+	subject, body := calendarAccessNotGrantedEmail(s.cfg, host, calendarName)
+
+	go func() {
+		if err := s.sendEmail(host.Email, subject, body, ""); err != nil {
+			log.Printf("[EMAIL] Error sending calendar access notification to %s: %v", host.Email, err)
+		}
+	}()
+}
+
+// calendarAccessNotGrantedEmail builds the subject and plain-text body of
+// the access-not-granted email.
+func calendarAccessNotGrantedEmail(cfg *config.Config, host *models.Host, calendarName string) (subject, body string) {
+	account := "your Google Calendar"
+	if calendarName != "" && calendarName != "Google Calendar" {
+		account = fmt.Sprintf("your Google Calendar (%s)", calendarName)
+	}
+
+	subject = "Action needed: let MeetWhen see your Google Calendar"
+	body = fmt.Sprintf(`Hello %s,
+
+When you connected %s, Google gave MeetWhen permission to add events but not to see your calendars. So MeetWhen can't check when you're busy, and your booking page may offer times that clash with your existing events.
+
+To fix it:
+1. Open %s/dashboard/calendars
+2. Click "Reconnect Google Calendar"
+3. On Google's consent screen, leave every permission ticked
+
+Sorry about this. We should have caught it when you connected.
+
+Best regards,
+Meet When`,
+		host.Name,
+		account,
+		cfg.Server.BaseURL,
+	)
+	return subject, body
+}
+
 func formatCancelReason(reason string) string {
 	if reason == "" {
 		return ""

@@ -5,13 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/meet-when/meet-when/internal/middleware"
 	"github.com/meet-when/meet-when/internal/models"
 	"github.com/meet-when/meet-when/internal/services"
 )
@@ -188,27 +191,25 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	// State contains hostID for calendar connection
 	// For login/register, it would be different
 	if state != "" {
-		// Check if this is from onboarding (state ends with :onboarding)
-		fromOnboarding := false
-		hostID := state
-		if len(state) > 11 && state[len(state)-11:] == ":onboarding" {
-			fromOnboarding = true
-			hostID = state[:len(state)-11]
+		st := parseGoogleCalendarState(state)
+		if !h.calendarStateMatchesSession(w, r, st) {
+			return
 		}
+		if st.ReconnectConnectionID != "" {
+			h.reconnectGoogleCalendar(w, r, st, code)
+			return
+		}
+		fromOnboarding := st.FromOnboarding
 
 		// This is a calendar connection callback
 		// The state should contain the host ID
 		_, err := h.handlers.services.Calendar.ConnectGoogleCalendar(r.Context(), services.GoogleCalendarConnectInput{
-			HostID:      hostID,
+			HostID:      st.HostID,
 			AuthCode:    code,
 			RedirectURI: h.handlers.cfg.OAuth.Google.RedirectURL,
 		})
 		if err != nil {
-			if fromOnboarding {
-				h.handlers.redirect(w, r, "/onboarding/step/2?error=connection_failed")
-			} else {
-				h.handlers.redirect(w, r, "/dashboard/calendars?error=connection_failed")
-			}
+			h.handlers.redirect(w, r, googleConnectErrorRedirect(err, fromOnboarding))
 			return
 		}
 		if fromOnboarding {
@@ -220,6 +221,127 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.handlers.error(w, r, http.StatusBadRequest, "Invalid state")
+}
+
+// calendarStateMatchesSession reports whether the host logged in on r's
+// session is the host named in the calendar OAuth state, so a forged state
+// cannot attach a Google grant to someone else's account. When it is not, it
+// redirects (to login without a session) and returns false.
+func (h *AuthHandler) calendarStateMatchesSession(w http.ResponseWriter, r *http.Request, st googleCalendarState) bool {
+	host := middleware.SessionHost(r, h.handlers.services.Session)
+	if host == nil {
+		log.Printf("[CALENDAR] Google callback without a valid session for state host %s", st.HostID)
+		h.handlers.redirect(w, r, "/auth/login")
+		return false
+	}
+	if host.Host.ID != st.HostID {
+		log.Printf("[CALENDAR] WARNING: Google callback state host %s does not match session host %s; ignoring", st.HostID, host.Host.ID)
+		h.handlers.redirect(w, r, "/dashboard/calendars?error=connection_failed")
+		return false
+	}
+	return true
+}
+
+// googleCalendarState is the decoded OAuth state of a Google Calendar
+// connect: "hostID" (dashboard connect), "hostID:onboarding" (onboarding
+// connect) or "hostID:reconnect:connectionID" (repair an existing connection).
+type googleCalendarState struct {
+	HostID                string
+	FromOnboarding        bool
+	ReconnectConnectionID string
+}
+
+const (
+	onboardingStateSuffix = ":onboarding"
+	reconnectStateMarker  = ":reconnect:"
+)
+
+// reconnectGoogleState is the OAuth state that repairs connectionID in place.
+func reconnectGoogleState(hostID, connectionID string) string {
+	return hostID + reconnectStateMarker + connectionID
+}
+
+// parseGoogleCalendarState decodes a Google Calendar OAuth state. Anything
+// that is not a well-formed onboarding or reconnect state is a plain host ID.
+func parseGoogleCalendarState(state string) googleCalendarState {
+	if hostID, connID, ok := strings.Cut(state, reconnectStateMarker); ok &&
+		hostID != "" && connID != "" && !strings.Contains(connID, ":") {
+		return googleCalendarState{HostID: hostID, ReconnectConnectionID: connID}
+	}
+	if hostID, ok := strings.CutSuffix(state, onboardingStateSuffix); ok && hostID != "" {
+		return googleCalendarState{HostID: hostID, FromOnboarding: true}
+	}
+	return googleCalendarState{HostID: state}
+}
+
+// reconnectGoogleCalendar finishes a reconnect OAuth round trip by repairing
+// the existing connection, then returns the host to the calendars page.
+func (h *AuthHandler) reconnectGoogleCalendar(w http.ResponseWriter, r *http.Request, st googleCalendarState, code string) {
+	err := h.handlers.services.Calendar.ReconnectGoogleCalendar(r.Context(), st.HostID, st.ReconnectConnectionID, code, h.handlers.cfg.OAuth.Google.RedirectURL)
+	if err != nil {
+		log.Printf("[CALENDAR] reconnect of connection %s failed: %v", st.ReconnectConnectionID, err)
+		h.handlers.redirect(w, r, googleReconnectErrorRedirect(err))
+		return
+	}
+	h.handlers.redirect(w, r, "/dashboard/calendars?success="+calendarReconnectedCode)
+}
+
+// googleReconnectErrorRedirect is googleConnectErrorRedirect for a reconnect,
+// with its own code for a connection the host does not own.
+func googleReconnectErrorRedirect(err error) string {
+	if errors.Is(err, services.ErrCalendarNotFound) {
+		return "/dashboard/calendars?error=" + calendarNotFoundCode
+	}
+	return googleConnectErrorRedirect(err, false)
+}
+
+const (
+	// calendarNotFoundCode is the ?error= code for a reconnect of a
+	// connection that does not exist or belongs to someone else.
+	calendarNotFoundCode = "calendar_not_found"
+	// calendarReconnectedCode is the ?success= code after a reconnect.
+	calendarReconnectedCode = "calendar_reconnected"
+)
+
+// googleConnectErrorRedirect returns where to send the user after a failed
+// Google Calendar connect, carrying an error code the page renders.
+func googleConnectErrorRedirect(err error, fromOnboarding bool) string {
+	code := "connection_failed"
+	if errors.Is(err, services.ErrCalendarScope) {
+		code = calendarScopeMissingCode
+	}
+	if fromOnboarding {
+		return "/onboarding/step/2?error=" + code
+	}
+	return "/dashboard/calendars?error=" + code
+}
+
+// calendarScopeMissingCode is the ?error= code for a Google connect where the
+// user did not grant calendar read access.
+const calendarScopeMissingCode = "calendar_scope_missing"
+
+// calendarsPageFlash returns the calendars page flash for its ?error= or
+// ?success= code, or nil.
+func calendarsPageFlash(query url.Values) *FlashMessage {
+	if query.Get("success") == calendarReconnectedCode {
+		return &FlashMessage{
+			Type:    "success",
+			Message: "Google Calendar reconnected. MeetWhen can see when you're busy again.",
+		}
+	}
+	return calendarConnectErrorFlash(query.Get("error"))
+}
+
+// calendarConnectErrorFlash returns the flash message for a calendar-connect
+// ?error= code, or nil when the code has no dedicated message.
+func calendarConnectErrorFlash(code string) *FlashMessage {
+	if code != calendarScopeMissingCode {
+		return nil
+	}
+	return &FlashMessage{
+		Type:    "error",
+		Message: "Google didn't give MeetWhen permission to see your calendars. Please connect again and leave the 'See your calendars' / calendar access box ticked.",
+	}
 }
 
 // ZoomCallback handles Zoom OAuth callback
