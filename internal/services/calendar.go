@@ -25,6 +25,12 @@ var (
 	// ErrCalendarTransient marks a provider failure that is expected to clear
 	// on its own (5xx, 429, 408, network errors, timeouts).
 	ErrCalendarTransient = errors.New("calendar provider temporarily unavailable")
+	// ErrCalendarScope marks a Google grant that lacks calendar read access
+	// (the user unticked it on the granular consent screen).
+	ErrCalendarScope = errors.New("calendar access not granted")
+	// ErrCalendarNoCalendars marks a connection with no provider calendars,
+	// whose busy times therefore cannot be checked.
+	ErrCalendarNoCalendars = errors.New("no calendars available for this connection")
 )
 
 // CalendarService handles calendar operations
@@ -66,6 +72,9 @@ func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input Googl
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange auth code: %w", err)
 	}
+	if !grantsGoogleCalendarRead(tokens.Scope) {
+		return nil, fmt.Errorf("%w: granted scopes %q", ErrCalendarScope, tokens.Scope)
+	}
 
 	now := models.Now()
 	expiry := models.NewSQLiteTime(time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second))
@@ -105,6 +114,17 @@ func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input Googl
 	}
 
 	return connection, nil
+}
+
+// grantsGoogleCalendarRead reports whether a space-separated OAuth scope list
+// includes a scope that can read the user's calendars.
+func grantsGoogleCalendarRead(scope string) bool {
+	for _, sc := range strings.Fields(scope) {
+		if sc == "https://www.googleapis.com/auth/calendar.readonly" || sc == "https://www.googleapis.com/auth/calendar" {
+			return true
+		}
+	}
+	return false
 }
 
 // CalDAVConnectInput represents input for connecting a CalDAV calendar
@@ -320,6 +340,13 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 		return err
 	}
 
+	// With no calendars there is nothing to read busy times from: reporting
+	// synced would hide that bookings are not being checked for conflicts.
+	if len(calendars) == 0 {
+		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, noCalendarsMessage, nil)
+		return ErrCalendarNoCalendars
+	}
+
 	start := time.Now()
 	end := start.Add(24 * time.Hour)
 
@@ -354,6 +381,12 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 	_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusSynced, "", &now)
 	return nil
 }
+
+// Host-facing messages for connections that cannot read calendars.
+const (
+	noCalendarsMessage     = "No calendars found. Please reconnect and allow MeetWhen to see your calendars."
+	scopeNotGrantedMessage = "Calendar access not granted. Please reconnect and allow MeetWhen to see your calendars."
+)
 
 // syncProviderCalendar tests connectivity to a single calendar and records the
 // outcome on its provider_calendars row.
@@ -839,6 +872,7 @@ type googleTokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int    `json:"expires_in"`
 	TokenType    string `json:"token_type"`
+	Scope        string `json:"scope"`
 }
 
 func (s *CalendarService) exchangeGoogleAuthCode(code, redirectURI string) (*googleTokenResponse, error) {
@@ -1032,6 +1066,9 @@ func (s *CalendarService) listGoogleCalendars(ctx context.Context, conn *models.
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
+		if isGoogleScopeInsufficient(resp.StatusCode, body) {
+			return nil, fmt.Errorf("%w: calendarList request failed (%d): %s", ErrCalendarScope, resp.StatusCode, string(body))
+		}
 		return nil, fmt.Errorf("calendarList request failed (%d): %s", resp.StatusCode, string(body))
 	}
 
@@ -1050,6 +1087,16 @@ func (s *CalendarService) listGoogleCalendars(ctx context.Context, conn *models.
 		out = append(out, it)
 	}
 	return out, nil
+}
+
+// isGoogleScopeInsufficient reports whether a Google API response is the 403
+// sent when the access token lacks the scope the call needs.
+func isGoogleScopeInsufficient(status int, body []byte) bool {
+	if status != http.StatusForbidden {
+		return false
+	}
+	b := string(body)
+	return strings.Contains(b, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") || strings.Contains(b, "insufficientPermissions")
 }
 
 // refreshGoogleCalendarList re-enumerates the connection's calendars from

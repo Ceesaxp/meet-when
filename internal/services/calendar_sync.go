@@ -31,7 +31,15 @@ type CalendarSyncService struct {
 	// connection ID; transientAlertAfter is the count that triggers an alert.
 	transientFailures   map[string]int
 	transientAlertAfter int
-	mu                  sync.Mutex
+	// scopeRelistBackoff is how long re-listing is paused for a connection
+	// whose grant lacks calendar read access; relistNotBefore holds the
+	// per-connection resume time. An entry also marks the connection as
+	// scope-blocked (not synced) until a re-list succeeds.
+	scopeRelistBackoff time.Duration
+	relistNotBefore    map[string]time.Time
+	// now is the clock; tests replace it to move time forward.
+	now func() time.Time
+	mu  sync.Mutex
 }
 
 // NewCalendarSyncService creates a new calendar sync service
@@ -47,6 +55,9 @@ func NewCalendarSyncService(calendar *CalendarService, email *EmailService, repo
 		// 3 cycles x 15 minutes: matches the outage message below.
 		transientFailures:   make(map[string]int),
 		transientAlertAfter: 3,
+		scopeRelistBackoff:  24 * time.Hour,
+		relistNotBefore:     make(map[string]time.Time),
+		now:                 time.Now,
 	}
 }
 
@@ -106,12 +117,28 @@ func (s *CalendarSyncService) syncAllCalendars() {
 	for _, conn := range connections {
 		// Periodically re-list calendars to pick up additions/removals at the
 		// provider. The list-fetch is rate-limited per connection.
+		relisted := false
 		if s.shouldRelist(conn.ID) {
-			if _, err := s.calendar.RefreshConnectionCalendarList(ctx, conn.HostID, conn.ID); err != nil {
+			_, err := s.calendar.RefreshConnectionCalendarList(ctx, conn.HostID, conn.ID)
+			if errors.Is(err, ErrCalendarScope) {
+				s.handleScopeFailure(ctx, conn, err)
+				failCount++
+				continue
+			}
+			if err != nil {
 				log.Printf("[CALENDAR_SYNC] re-list failed for connection %s: %v", conn.ID, err)
 			} else {
 				s.markRelisted(conn.ID)
+				relisted = true
 			}
+		}
+
+		// A connection without calendar access stays failed until a re-list
+		// succeeds; syncing its stale calendars could flip it to synced and
+		// re-email the host at the next scope failure.
+		if !relisted && s.scopeBlocked(conn.ID) {
+			failCount++
+			continue
 		}
 
 		err := s.syncCalendar(ctx, conn)
@@ -168,6 +195,23 @@ func (s *CalendarSyncService) handleTransientFailure(ctx context.Context, conn *
 	}
 }
 
+// handleScopeFailure marks a connection whose grant lacks calendar read
+// access failed, notifies the host once (gated on the status loaded from the
+// DB this cycle, so restarts do not re-send) and pauses re-listing it for
+// scopeRelistBackoff.
+func (s *CalendarSyncService) handleScopeFailure(ctx context.Context, conn *models.CalendarConnection, err error) {
+	log.Printf("[CALENDAR_SYNC] calendar access not granted for connection %s, pausing re-list for %v: %v", conn.ID, s.scopeRelistBackoff, err)
+	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, scopeNotGrantedMessage); uerr != nil {
+		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after scope error: %v", conn.ID, uerr)
+	}
+	if conn.SyncStatus != models.CalendarSyncStatusFailed {
+		s.notifyHost(ctx, conn, scopeNotGrantedMessage)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.relistNotBefore[conn.ID] = s.now().Add(s.scopeRelistBackoff)
+}
+
 const transientOutageMessage = "Google Calendar has been unreachable for 45+ minutes; we will keep retrying."
 
 func (s *CalendarSyncService) incrementTransientFailures(connectionID string) int {
@@ -188,24 +232,44 @@ func (s *CalendarSyncService) resetTransientFailures(connectionID string) {
 func (s *CalendarSyncService) shouldRelist(connectionID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.now().Before(s.relistNotBefore[connectionID]) {
+		return false
+	}
 	last, ok := s.lastRelisted[connectionID]
 	if !ok {
 		return true
 	}
-	return time.Since(last) >= s.relistEvery
+	return s.now().Sub(last) >= s.relistEvery
 }
 
+// markRelisted records a successful re-list, which also clears any scope
+// failure state for the connection.
 func (s *CalendarSyncService) markRelisted(connectionID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastRelisted[connectionID] = time.Now()
+	s.lastRelisted[connectionID] = s.now()
+	delete(s.relistNotBefore, connectionID)
+}
+
+// scopeBlocked reports whether the connection's last re-list failed for lack
+// of calendar access and no re-list has succeeded since.
+func (s *CalendarSyncService) scopeBlocked(connectionID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.relistNotBefore[connectionID]
+	return ok
 }
 
 // notifySyncFailure sends a one-time email to the host when a calendar transitions to failed
 func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models.CalendarConnection, syncErr error) {
 	errMsg := syncErr.Error()
-	if errors.Is(syncErr, ErrCalendarAuth) {
+	switch {
+	case errors.Is(syncErr, ErrCalendarAuth):
 		errMsg = "Authentication expired. Please reconnect your calendar."
+	case errors.Is(syncErr, ErrCalendarScope):
+		errMsg = scopeNotGrantedMessage
+	case errors.Is(syncErr, ErrCalendarNoCalendars):
+		errMsg = noCalendarsMessage
 	}
 	s.notifyHost(ctx, cal, errMsg)
 }

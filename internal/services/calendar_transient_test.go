@@ -32,6 +32,9 @@ type fakeGoogle struct {
 	tokenHits     atomic.Int32
 	freeBusyReply tokenReply
 	freeBusyHits  atomic.Int32
+	// calendarListReply answers calendarList; unset means 404.
+	calendarListReply tokenReply
+	calendarListHits  atomic.Int32
 }
 
 func (f *fakeGoogle) handler() http.Handler {
@@ -51,6 +54,17 @@ func (f *fakeGoogle) handler() http.Handler {
 		reply := f.freeBusyReply
 		if reply.status == 0 {
 			reply = tokenReply{http.StatusOK, `{"calendars":{}}`}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(reply.status)
+		_, _ = w.Write([]byte(reply.body))
+	})
+	mux.HandleFunc("/calendar/v3/users/me/calendarList", func(w http.ResponseWriter, r *http.Request) {
+		f.calendarListHits.Add(1)
+		reply := f.calendarListReply
+		if reply.status == 0 {
+			http.NotFound(w, r)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(reply.status)

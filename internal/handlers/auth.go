@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -204,11 +205,7 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 			RedirectURI: h.handlers.cfg.OAuth.Google.RedirectURL,
 		})
 		if err != nil {
-			if fromOnboarding {
-				h.handlers.redirect(w, r, "/onboarding/step/2?error=connection_failed")
-			} else {
-				h.handlers.redirect(w, r, "/dashboard/calendars?error=connection_failed")
-			}
+			h.handlers.redirect(w, r, googleConnectErrorRedirect(err, fromOnboarding))
 			return
 		}
 		if fromOnboarding {
@@ -220,6 +217,35 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.handlers.error(w, r, http.StatusBadRequest, "Invalid state")
+}
+
+// googleConnectErrorRedirect returns where to send the user after a failed
+// Google Calendar connect, carrying an error code the page renders.
+func googleConnectErrorRedirect(err error, fromOnboarding bool) string {
+	code := "connection_failed"
+	if errors.Is(err, services.ErrCalendarScope) {
+		code = calendarScopeMissingCode
+	}
+	if fromOnboarding {
+		return "/onboarding/step/2?error=" + code
+	}
+	return "/dashboard/calendars?error=" + code
+}
+
+// calendarScopeMissingCode is the ?error= code for a Google connect where the
+// user did not grant calendar read access.
+const calendarScopeMissingCode = "calendar_scope_missing"
+
+// calendarConnectErrorFlash returns the flash message for a calendar-connect
+// ?error= code, or nil when the code has no dedicated message.
+func calendarConnectErrorFlash(code string) *FlashMessage {
+	if code != calendarScopeMissingCode {
+		return nil
+	}
+	return &FlashMessage{
+		Type:    "error",
+		Message: "Google didn't give MeetWhen permission to see your calendars. Please connect again and leave the 'See your calendars' / calendar access box ticked.",
+	}
 }
 
 // ZoomCallback handles Zoom OAuth callback

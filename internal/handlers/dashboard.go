@@ -92,6 +92,7 @@ func (h *DashboardHandler) Calendars(w http.ResponseWriter, r *http.Request) {
 		Tenant:       host.Tenant,
 		ActiveNav:    "calendars",
 		PendingCount: h.getPendingCount(r, host.Host.ID),
+		Flash:        calendarConnectErrorFlash(r.URL.Query().Get("error")),
 		Data: map[string]interface{}{
 			"Calendars":         tree,
 			"Conferencing":      conferencing,

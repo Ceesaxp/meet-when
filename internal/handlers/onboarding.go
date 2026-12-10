@@ -85,6 +85,7 @@ func (h *OnboardingHandler) Step(w http.ResponseWriter, r *http.Request) {
 		Title:  "Welcome to MeetWhen",
 		Host:   host.Host,
 		Tenant: host.Tenant,
+		Flash:  calendarConnectErrorFlash(r.URL.Query().Get("error")),
 		Data: map[string]interface{}{
 			"Step":          step,
 			"StepData":      data,
