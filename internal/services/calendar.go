@@ -65,7 +65,9 @@ type GoogleCalendarConnectInput struct {
 }
 
 // ConnectGoogleCalendar connects a Google Calendar using OAuth and enumerates
-// the calendars under the account into provider_calendars.
+// the calendars under the account into provider_calendars. If the host has a
+// Google connection blocked for lack of calendar access, the oldest such one
+// is repaired in place and returned instead of creating a new connection.
 func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input GoogleCalendarConnectInput) (*models.CalendarConnection, error) {
 	// Exchange auth code for tokens
 	tokens, err := s.exchangeGoogleAuthCode(input.AuthCode, input.RedirectURI)
@@ -74,6 +76,19 @@ func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input Googl
 	}
 	if !grantsGoogleCalendarRead(tokens.Scope) {
 		return nil, fmt.Errorf("%w: granted scopes %q", ErrCalendarScope, tokens.Scope)
+	}
+
+	// A connection blocked for lack of calendar access is what this grant
+	// fixes: repair it rather than leave it failing beside a new one.
+	blocked, err := s.oldestAccessBlockedConnection(ctx, input.HostID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked != nil {
+		if err := s.repairGoogleConnection(ctx, blocked, tokens); err != nil {
+			return nil, err
+		}
+		return s.repos.Calendar.GetByID(ctx, blocked.ID)
 	}
 
 	now := models.Now()
@@ -116,6 +131,22 @@ func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input Googl
 	return connection, nil
 }
 
+// oldestAccessBlockedConnection returns hostID's oldest connection for which
+// CalendarAccessNotGranted holds, or nil when there is none.
+func (s *CalendarService) oldestAccessBlockedConnection(ctx context.Context, hostID string) (*models.CalendarConnection, error) {
+	conns, err := s.repos.Calendar.GetByHostID(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	var oldest *models.CalendarConnection
+	for _, conn := range conns {
+		if CalendarAccessNotGranted(conn) && (oldest == nil || conn.CreatedAt.Before(oldest.CreatedAt.Time)) {
+			oldest = conn
+		}
+	}
+	return oldest, nil
+}
+
 // ReconnectGoogleCalendar repairs an existing Google connection in place
 // with a fresh OAuth grant: it stores the new tokens on the same row,
 // re-lists the account's calendars into it and marks it synced. A grant
@@ -134,7 +165,14 @@ func (s *CalendarService) ReconnectGoogleCalendar(ctx context.Context, hostID, c
 	if !grantsGoogleCalendarRead(tokens.Scope) {
 		return fmt.Errorf("%w: granted scopes %q", ErrCalendarScope, tokens.Scope)
 	}
+	return s.repairGoogleConnection(ctx, conn, tokens)
+}
 
+// repairGoogleConnection stores a fresh grant's tokens on the existing
+// connection conn, re-lists the account's calendars into it and marks it
+// synced. It fails with ErrCalendarNoCalendars, leaving conn failed, when the
+// account has no calendars.
+func (s *CalendarService) repairGoogleConnection(ctx context.Context, conn *models.CalendarConnection, tokens *googleTokenResponse) error {
 	expiry := models.NewSQLiteTime(time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second))
 	conn.AccessToken = tokens.AccessToken
 	conn.TokenExpiry = &expiry
@@ -150,18 +188,18 @@ func (s *CalendarService) ReconnectGoogleCalendar(ctx context.Context, hostID, c
 		return fmt.Errorf("failed to list calendars: %w", err)
 	}
 	if len(calendars) == 0 {
-		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, NoCalendarsMessage, nil)
+		_ = s.repos.Calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, NoCalendarsMessage, nil)
 		return ErrCalendarNoCalendars
 	}
 
-	if primary, _ := s.primaryProviderCalendar(ctx, connectionID); primary != nil {
+	if primary, _ := s.primaryProviderCalendar(ctx, conn.ID); primary != nil {
 		conn.Name = primary.Name
 		conn.CalendarID = primary.ProviderCalendarID
 		if err := s.repos.Calendar.Update(ctx, conn); err != nil {
 			return err
 		}
 	}
-	return s.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusSynced, "")
+	return s.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusSynced, "")
 }
 
 // grantsGoogleCalendarRead reports whether a space-separated OAuth scope list
