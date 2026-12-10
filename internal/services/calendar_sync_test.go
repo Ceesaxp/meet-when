@@ -16,20 +16,34 @@ import (
 	"github.com/meet-when/meet-when/internal/repository"
 )
 
+// Kinds of email recordingSyncNotifier distinguishes.
+const (
+	emailSyncFailed       = "sync_failed"
+	emailAccessNotGranted = "access_not_granted"
+)
+
 type syncFailedEmail struct {
-	hostID, calendarName, errMsg string
+	kind, hostID, calendarName, errMsg string
 }
 
-// recordingSyncNotifier captures SendCalendarSyncFailed calls.
+// recordingSyncNotifier captures calendarSyncNotifier calls.
 type recordingSyncNotifier struct {
 	mu   sync.Mutex
 	sent []syncFailedEmail
 }
 
 func (r *recordingSyncNotifier) SendCalendarSyncFailed(_ context.Context, host *models.Host, calendarName, errMsg string) {
+	r.record(syncFailedEmail{emailSyncFailed, host.ID, calendarName, errMsg})
+}
+
+func (r *recordingSyncNotifier) SendCalendarAccessNotGranted(_ context.Context, host *models.Host, calendarName string) {
+	r.record(syncFailedEmail{emailAccessNotGranted, host.ID, calendarName, ""})
+}
+
+func (r *recordingSyncNotifier) record(e syncFailedEmail) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sent = append(r.sent, syncFailedEmail{host.ID, calendarName, errMsg})
+	r.sent = append(r.sent, e)
 }
 
 func (r *recordingSyncNotifier) emails() []syncFailedEmail {
@@ -152,8 +166,8 @@ func TestSync_TokenInvalidGrantShouldMarkFailedAndEmailOnce(t *testing.T) {
 		t.Errorf("want connection failed, got %s", got)
 	}
 	emails := h.notifier.emails()
-	if len(emails) != 1 || !strings.Contains(emails[0].errMsg, "reconnect") {
-		t.Errorf("want exactly one reconnect email, got %+v", emails)
+	if len(emails) != 1 || emails[0].kind != emailSyncFailed || !strings.Contains(emails[0].errMsg, "reconnect") {
+		t.Errorf("want exactly one sync-failed reconnect email, got %+v", emails)
 	}
 	if got := h.fake.tokenHits.Load(); got != 1 {
 		t.Errorf("want 1 token endpoint hit (no retry), got %d", got)
@@ -241,7 +255,7 @@ func TestSync_ConsecutiveTransientCyclesShouldAlertOnceAtThreshold(t *testing.T)
 
 	_ = h.cycle(t)
 	emails := h.notifier.emails()
-	if len(emails) != 1 || !strings.Contains(emails[0].errMsg, "unreachable") {
+	if len(emails) != 1 || emails[0].kind != emailSyncFailed || !strings.Contains(emails[0].errMsg, "unreachable") {
 		t.Fatalf("after 3rd transient cycle: want exactly one unreachable email, got %+v", emails)
 	}
 	conn := h.connection(t)

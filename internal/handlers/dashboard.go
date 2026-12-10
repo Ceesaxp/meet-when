@@ -44,6 +44,11 @@ func (h *DashboardHandler) Home(w http.ResponseWriter, r *http.Request) {
 	// Get templates count
 	templates, _ := h.handlers.services.Template.GetTemplates(r.Context(), host.Host.ID)
 
+	connections, err := h.handlers.services.Calendar.GetCalendars(r.Context(), host.Host.ID)
+	if err != nil {
+		log.Printf("Error fetching calendars: %v", err)
+	}
+
 	h.handlers.render(w, "dashboard_home.html", PageData{
 		Title:        "Dashboard",
 		Host:         host.Host,
@@ -52,9 +57,10 @@ func (h *DashboardHandler) Home(w http.ResponseWriter, r *http.Request) {
 		PendingCount: len(pending),
 		BaseURL:      h.handlers.cfg.Server.BaseURL,
 		Data: map[string]interface{}{
-			"Bookings":     bookings,
-			"PendingCount": len(pending),
-			"Templates":    templates,
+			"Bookings":              bookings,
+			"PendingCount":          len(pending),
+			"Templates":             templates,
+			"CalendarAccessBlocked": calendarAccessBlockedConnection(connections),
 		},
 	})
 }
@@ -92,14 +98,15 @@ func (h *DashboardHandler) Calendars(w http.ResponseWriter, r *http.Request) {
 		Tenant:       host.Tenant,
 		ActiveNav:    "calendars",
 		PendingCount: h.getPendingCount(r, host.Host.ID),
-		Flash:        calendarConnectErrorFlash(r.URL.Query().Get("error")),
+		Flash:        calendarsPageFlash(r.URL.Query()),
 		Data: map[string]interface{}{
-			"Calendars":         tree,
-			"Conferencing":      conferencing,
-			"GoogleAuthURL":     googleAuthURL,
-			"ZoomAuthURL":       zoomAuthURL,
-			"Palette":           paletteData,
-			"DefaultCalendarID": derefString(host.Host.DefaultCalendarID),
+			"Calendars":             tree,
+			"Conferencing":          conferencing,
+			"GoogleAuthURL":         googleAuthURL,
+			"ZoomAuthURL":           zoomAuthURL,
+			"Palette":               paletteData,
+			"DefaultCalendarID":     derefString(host.Host.DefaultCalendarID),
+			"CalendarAccessBlocked": calendarAccessBlockedConnection(tree),
 		},
 	})
 }
@@ -125,6 +132,37 @@ func (h *DashboardHandler) ConnectGoogle(w http.ResponseWriter, r *http.Request)
 	authURL := h.handlers.services.Calendar.GetGoogleAuthURL(host.Host.ID)
 	log.Printf("Redirecting to Google auth URL: %s", authURL)
 	http.Redirect(w, r, authURL, http.StatusSeeOther)
+}
+
+// ReconnectGoogle starts a Google OAuth round trip that repairs an existing
+// connection of the logged-in host in place instead of adding a new one.
+func (h *DashboardHandler) ReconnectGoogle(w http.ResponseWriter, r *http.Request) {
+	host := middleware.GetHost(r.Context())
+	if host == nil {
+		h.handlers.redirect(w, r, "/auth/login")
+		return
+	}
+
+	conn, err := h.handlers.services.Calendar.GetCalendar(r.Context(), r.PathValue("id"))
+	if err != nil || conn == nil || conn.HostID != host.Host.ID || conn.Provider != models.CalendarProviderGoogle {
+		h.handlers.redirect(w, r, "/dashboard/calendars?error="+calendarNotFoundCode)
+		return
+	}
+
+	authURL := h.handlers.services.Calendar.GetGoogleAuthURL(reconnectGoogleState(host.Host.ID, conn.ID))
+	http.Redirect(w, r, authURL, http.StatusSeeOther)
+}
+
+// calendarAccessBlockedConnection returns the first connection MeetWhen
+// cannot read calendars from, or nil. The dashboard shows a reconnect banner
+// for it.
+func calendarAccessBlockedConnection(conns []*models.CalendarConnection) *models.CalendarConnection {
+	for _, c := range conns {
+		if services.CalendarAccessNotGranted(c) {
+			return c
+		}
+	}
+	return nil
 }
 
 // ConnectCalDAV handles CalDAV connection form

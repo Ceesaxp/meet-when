@@ -95,6 +95,15 @@ func (h *syncHarness) assertEmails(t *testing.T, phase string, want int) {
 	}
 }
 
+func (h *syncHarness) assertAllEmailsAre(t *testing.T, kind string) {
+	t.Helper()
+	for _, e := range h.notifier.emails() {
+		if e.kind != kind {
+			t.Errorf("want only %s emails, got %+v", kind, e)
+		}
+	}
+}
+
 func (h *syncHarness) assertCalendarListHits(t *testing.T, phase string, want int32) {
 	t.Helper()
 	if got := h.fake.calendarListHits.Load(); got != want {
@@ -116,9 +125,7 @@ func TestSyncAll_ScopeInsufficientConnectionShouldEmailExactlyOnceAcrossCyclesAn
 	h.assertCalendarListHits(t, "first cycle", 1)
 	h.assertConnectionFailedWith(t, "Calendar access not granted")
 	h.assertEmails(t, "first cycle", 1)
-	if emails := h.notifier.emails(); len(emails) == 1 && !strings.Contains(emails[0].errMsg, "Calendar access not granted") {
-		t.Errorf("want scope message in email, got %q", emails[0].errMsg)
-	}
+	h.assertAllEmailsAre(t, emailAccessNotGranted)
 	if !strings.Contains(logs.String(), "Sync complete: 0 succeeded, 1 failed, 0 transient") {
 		t.Errorf("want scope failure counted as failed in summary, got log:\n%s", logs.String())
 	}
@@ -151,6 +158,7 @@ func TestSyncAll_ScopeInsufficientConnectionShouldEmailExactlyOnceAcrossCyclesAn
 	restarted.syncAllCalendars()
 	h.assertCalendarListHits(t, "after restart", 3)
 	h.assertEmails(t, "after restart", 1)
+	h.assertAllEmailsAre(t, emailAccessNotGranted)
 	if got := h.connection(t).SyncStatus; got != models.CalendarSyncStatusFailed {
 		t.Errorf("after restart: want connection failed, got %s", got)
 	}
@@ -164,15 +172,17 @@ func TestSyncAll_ScopeInsufficientWithExistingCalendarsShouldMarkFailedAndEmailO
 
 	h.assertConnectionFailedWith(t, "Calendar access not granted")
 	h.assertEmails(t, "scope 403 cycle", 1)
+	h.assertAllEmailsAre(t, emailAccessNotGranted)
 	if got := fake.freeBusyHits.Load(); got != 0 {
 		t.Errorf("want syncCalendar skipped on scope failure (no freeBusy), got %d hits", got)
 	}
 }
 
-func TestNotifySyncFailure_ShouldUseHumanMessagesForScopeAndNoCalendars(t *testing.T) {
+func TestNotifySyncFailure_ShouldChooseEmailByErrorType(t *testing.T) {
 	cases := map[error]string{
-		ErrCalendarScope:       "Calendar access not granted. Please reconnect and allow MeetWhen to see your calendars.",
-		ErrCalendarNoCalendars: "No calendars found. Please reconnect and allow MeetWhen to see your calendars.",
+		ErrCalendarScope:       emailAccessNotGranted,
+		ErrCalendarNoCalendars: emailAccessNotGranted,
+		ErrCalendarAuth:        emailSyncFailed,
 	}
 	for sentinel, want := range cases {
 		h := newSyncHarness(t, &fakeGoogle{tokenReplies: []tokenReply{tokenOK}}, 0)
@@ -180,10 +190,19 @@ func TestNotifySyncFailure_ShouldUseHumanMessagesForScopeAndNoCalendars(t *testi
 		h.svc.notifySyncFailure(context.Background(), h.connection(t), errors.Join(sentinel, errors.New("detail")))
 
 		emails := h.notifier.emails()
-		if len(emails) != 1 || emails[0].errMsg != want {
-			t.Errorf("%v: want one email %q, got %+v", sentinel, want, emails)
+		if len(emails) != 1 || emails[0].kind != want {
+			t.Errorf("%v: want one %s email, got %+v", sentinel, want, emails)
 		}
 	}
+}
+
+func TestSync_ZeroCalendarsShouldSendAccessNotGrantedEmail(t *testing.T) {
+	h := newSyncHarness(t, &fakeGoogle{tokenReplies: []tokenReply{tokenOK}}, 0)
+
+	_ = h.cycle(t)
+
+	h.assertEmails(t, "zero calendars", 1)
+	h.assertAllEmailsAre(t, emailAccessNotGranted)
 }
 
 // seedHostOnly seeds a host and removes the connection seedHostAndConnection

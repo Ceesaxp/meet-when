@@ -116,6 +116,54 @@ func (s *CalendarService) ConnectGoogleCalendar(ctx context.Context, input Googl
 	return connection, nil
 }
 
+// ReconnectGoogleCalendar repairs an existing Google connection in place
+// with a fresh OAuth grant: it stores the new tokens on the same row,
+// re-lists the account's calendars into it and marks it synced. A grant
+// without calendar read access is rejected with ErrCalendarScope and changes
+// nothing. It never creates a connection.
+func (s *CalendarService) ReconnectGoogleCalendar(ctx context.Context, hostID, connectionID, code, redirectURI string) error {
+	conn, err := s.repos.Calendar.GetByID(ctx, connectionID)
+	if err != nil || conn == nil || conn.HostID != hostID || conn.Provider != models.CalendarProviderGoogle {
+		return ErrCalendarNotFound
+	}
+
+	tokens, err := s.exchangeGoogleAuthCode(code, redirectURI)
+	if err != nil {
+		return fmt.Errorf("failed to exchange auth code: %w", err)
+	}
+	if !grantsGoogleCalendarRead(tokens.Scope) {
+		return fmt.Errorf("%w: granted scopes %q", ErrCalendarScope, tokens.Scope)
+	}
+
+	expiry := models.NewSQLiteTime(time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second))
+	conn.AccessToken = tokens.AccessToken
+	conn.TokenExpiry = &expiry
+	if tokens.RefreshToken != "" {
+		conn.RefreshToken = tokens.RefreshToken
+	}
+	if err := s.repos.Calendar.Update(ctx, conn); err != nil {
+		return err
+	}
+
+	calendars, err := s.refreshGoogleCalendarList(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("failed to list calendars: %w", err)
+	}
+	if len(calendars) == 0 {
+		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, NoCalendarsMessage, nil)
+		return ErrCalendarNoCalendars
+	}
+
+	if primary, _ := s.primaryProviderCalendar(ctx, connectionID); primary != nil {
+		conn.Name = primary.Name
+		conn.CalendarID = primary.ProviderCalendarID
+		if err := s.repos.Calendar.Update(ctx, conn); err != nil {
+			return err
+		}
+	}
+	return s.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusSynced, "")
+}
+
 // grantsGoogleCalendarRead reports whether a space-separated OAuth scope list
 // includes a scope that can read the user's calendars.
 func grantsGoogleCalendarRead(scope string) bool {
@@ -380,6 +428,16 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 	now := models.Now()
 	_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusSynced, "", &now)
 	return nil
+}
+
+// CalendarAccessNotGranted reports whether conn is a Google connection that
+// is failed because MeetWhen cannot read its calendars (missing scope or no
+// calendars), which the host fixes by reconnecting Google.
+func CalendarAccessNotGranted(conn *models.CalendarConnection) bool {
+	if conn == nil || conn.Provider != models.CalendarProviderGoogle || conn.SyncStatus != models.CalendarSyncStatusFailed {
+		return false
+	}
+	return conn.SyncError == ScopeNotGrantedMessage || conn.SyncError == NoCalendarsMessage
 }
 
 // Host-facing messages for connections that cannot read calendars.

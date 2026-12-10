@@ -15,6 +15,7 @@ import (
 // *EmailService satisfies it; tests can substitute a recorder.
 type calendarSyncNotifier interface {
 	SendCalendarSyncFailed(ctx context.Context, host *models.Host, calendarName, errMsg string)
+	SendCalendarAccessNotGranted(ctx context.Context, host *models.Host, calendarName string)
 }
 
 // CalendarSyncService handles background calendar synchronization
@@ -34,7 +35,8 @@ type CalendarSyncService struct {
 	// scopeRelistBackoff is how long re-listing is paused for a connection
 	// whose grant lacks calendar read access; relistNotBefore holds the
 	// per-connection resume time. An entry also marks the connection as
-	// scope-blocked (not synced) until a re-list succeeds.
+	// scope-blocked (not synced) until a re-list succeeds or the connection
+	// is seen no longer failed in the DB (repaired by a reconnect).
 	scopeRelistBackoff time.Duration
 	relistNotBefore    map[string]time.Time
 	// now is the clock; tests replace it to move time forward.
@@ -115,6 +117,12 @@ func (s *CalendarSyncService) syncAllCalendars() {
 	transientCount := 0
 
 	for _, conn := range connections {
+		// A scope-blocked connection that is no longer failed in the DB was
+		// repaired by a reconnect: drop the block so it re-lists and syncs now.
+		if conn.SyncStatus != models.CalendarSyncStatusFailed {
+			s.clearScopeBlock(conn.ID)
+		}
+
 		// Periodically re-list calendars to pick up additions/removals at the
 		// provider. The list-fetch is rate-limited per connection.
 		relisted := false
@@ -205,7 +213,7 @@ func (s *CalendarSyncService) handleScopeFailure(ctx context.Context, conn *mode
 		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after scope error: %v", conn.ID, uerr)
 	}
 	if conn.SyncStatus != models.CalendarSyncStatusFailed {
-		s.notifyHost(ctx, conn, ScopeNotGrantedMessage)
+		s.notifyAccessNotGranted(ctx, conn)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -251,6 +259,19 @@ func (s *CalendarSyncService) markRelisted(connectionID string) {
 	delete(s.relistNotBefore, connectionID)
 }
 
+// clearScopeBlock forgets a connection's scope failure and its last re-list
+// time, so the next shouldRelist check is due at once. A no-op for
+// connections that are not scope-blocked.
+func (s *CalendarSyncService) clearScopeBlock(connectionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.relistNotBefore[connectionID]; !ok {
+		return
+	}
+	delete(s.relistNotBefore, connectionID)
+	delete(s.lastRelisted, connectionID)
+}
+
 // scopeBlocked reports whether the connection's last re-list failed for lack
 // of calendar access and no re-list has succeeded since.
 func (s *CalendarSyncService) scopeBlocked(connectionID string) bool {
@@ -260,14 +281,20 @@ func (s *CalendarSyncService) scopeBlocked(connectionID string) bool {
 	return ok
 }
 
-// notifySyncFailure sends a one-time email to the host when a calendar transitions to failed
+// notifySyncFailure sends a one-time email to the host when a calendar
+// transitions to failed. A Google connection that cannot read calendars gets
+// the access-not-granted email; other failures get the generic sync-failed
+// one.
 func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models.CalendarConnection, syncErr error) {
+	accessErr := errors.Is(syncErr, ErrCalendarScope) || errors.Is(syncErr, ErrCalendarNoCalendars)
+	if accessErr && cal.Provider == models.CalendarProviderGoogle {
+		s.notifyAccessNotGranted(ctx, cal)
+		return
+	}
 	errMsg := syncErr.Error()
 	switch {
 	case errors.Is(syncErr, ErrCalendarAuth):
 		errMsg = "Authentication expired. Please reconnect your calendar."
-	case errors.Is(syncErr, ErrCalendarScope):
-		errMsg = ScopeNotGrantedMessage
 	case errors.Is(syncErr, ErrCalendarNoCalendars):
 		errMsg = NoCalendarsMessage
 	}
@@ -276,12 +303,27 @@ func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models
 
 // notifyHost emails the connection's host that its calendar sync failed.
 func (s *CalendarSyncService) notifyHost(ctx context.Context, cal *models.CalendarConnection, errMsg string) {
+	if host := s.hostToNotify(ctx, cal); host != nil {
+		s.email.SendCalendarSyncFailed(ctx, host, cal.Name, errMsg)
+	}
+}
+
+// notifyAccessNotGranted emails the connection's host that MeetWhen cannot
+// see their calendars, and how to fix it.
+func (s *CalendarSyncService) notifyAccessNotGranted(ctx context.Context, cal *models.CalendarConnection) {
+	if host := s.hostToNotify(ctx, cal); host != nil {
+		s.email.SendCalendarAccessNotGranted(ctx, host, cal.Name)
+	}
+}
+
+// hostToNotify loads the connection's host for a failure notification,
+// returning nil (and logging) if it cannot be loaded.
+func (s *CalendarSyncService) hostToNotify(ctx context.Context, cal *models.CalendarConnection) *models.Host {
 	host, err := s.repos.Host.GetByID(ctx, cal.HostID)
 	if err != nil || host == nil {
 		log.Printf("[CALENDAR_SYNC] Could not load host %s for sync failure notification: %v", cal.HostID, err)
-		return
+		return nil
 	}
-
 	log.Printf("[CALENDAR_SYNC] Calendar %s (%s) transitioned to failed for host %s, sending notification", cal.ID, cal.Name, host.Email)
-	s.email.SendCalendarSyncFailed(ctx, host, cal.Name, errMsg)
+	return host
 }

@@ -116,6 +116,7 @@ func main() {
 	dashboard.HandleFunc("POST /dashboard/calendars/connect/google", h.Dashboard.ConnectGoogle)
 	dashboard.HandleFunc("POST /dashboard/calendars/connect/caldav", h.Dashboard.ConnectCalDAV)
 	dashboard.HandleFunc("POST /dashboard/calendars/{id}/disconnect", h.Dashboard.DisconnectCalendar)
+	dashboard.HandleFunc("GET /dashboard/calendars/{id}/reconnect", h.Dashboard.ReconnectGoogle)
 	dashboard.HandleFunc("POST /dashboard/conferencing/{provider}/disconnect", h.Dashboard.DisconnectConferencing)
 	dashboard.HandleFunc("POST /dashboard/calendars/{id}/default", h.Dashboard.SetDefaultCalendar)
 	dashboard.HandleFunc("POST /dashboard/calendars/{id}/refresh", h.Dashboard.RefreshCalendarSync)
