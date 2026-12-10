@@ -105,6 +105,21 @@ func ExtractSessionToken(r *http.Request) (string, bool) {
 	return "", false
 }
 
+// SessionHost returns the host logged in on r's session (Bearer header or
+// session cookie), or nil when r carries no valid session. It is for handlers
+// outside RequireAuth that must still know who is logged in.
+func SessionHost(r *http.Request, sessionService *services.SessionService) *services.HostWithTenant {
+	token, _ := ExtractSessionToken(r)
+	if token == "" {
+		return nil
+	}
+	host, err := sessionService.ValidateSession(r.Context(), token)
+	if err != nil {
+		return nil
+	}
+	return host
+}
+
 // RequireAuth ensures the user is authenticated.
 // Supports both cookie-based sessions (browser) and Bearer token (API clients).
 func RequireAuth(sessionService *services.SessionService) func(http.Handler) http.Handler {

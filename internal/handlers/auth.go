@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/meet-when/meet-when/internal/middleware"
 	"github.com/meet-when/meet-when/internal/models"
 	"github.com/meet-when/meet-when/internal/services"
 )
@@ -191,6 +192,9 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	// For login/register, it would be different
 	if state != "" {
 		st := parseGoogleCalendarState(state)
+		if !h.calendarStateMatchesSession(w, r, st) {
+			return
+		}
 		if st.ReconnectConnectionID != "" {
 			h.reconnectGoogleCalendar(w, r, st, code)
 			return
@@ -217,6 +221,25 @@ func (h *AuthHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.handlers.error(w, r, http.StatusBadRequest, "Invalid state")
+}
+
+// calendarStateMatchesSession reports whether the host logged in on r's
+// session is the host named in the calendar OAuth state, so a forged state
+// cannot attach a Google grant to someone else's account. When it is not, it
+// redirects (to login without a session) and returns false.
+func (h *AuthHandler) calendarStateMatchesSession(w http.ResponseWriter, r *http.Request, st googleCalendarState) bool {
+	host := middleware.SessionHost(r, h.handlers.services.Session)
+	if host == nil {
+		log.Printf("[CALENDAR] Google callback without a valid session for state host %s", st.HostID)
+		h.handlers.redirect(w, r, "/auth/login")
+		return false
+	}
+	if host.Host.ID != st.HostID {
+		log.Printf("[CALENDAR] WARNING: Google callback state host %s does not match session host %s; ignoring", st.HostID, host.Host.ID)
+		h.handlers.redirect(w, r, "/dashboard/calendars?error=connection_failed")
+		return false
+	}
+	return true
 }
 
 // googleCalendarState is the decoded OAuth state of a Google Calendar

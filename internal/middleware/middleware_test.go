@@ -139,3 +139,12 @@ func TestGetHost(t *testing.T) {
 		t.Error("expected nil from empty context")
 	}
 }
+
+func TestSessionHost_NoTokenShouldReturnNilWithoutLookup(t *testing.T) {
+	req := httptest.NewRequest("GET", "/auth/google/callback", nil)
+
+	// A nil service proves no session lookup is attempted.
+	if host := SessionHost(req, nil); host != nil {
+		t.Errorf("want nil host without a session token, got %+v", host)
+	}
+}

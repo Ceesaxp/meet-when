@@ -97,9 +97,8 @@ func TestGoogleCallback_ReconnectForAnotherHostsConnectionShouldNotTouchIt(t *te
 	h := createTestHandlers(t, repos)
 
 	// The ownership check runs before the code exchange, so no Google call.
-	r := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=c&state="+intruder.Host.ID+":reconnect:"+conn.ID, nil)
 	w := httptest.NewRecorder()
-	h.Auth.GoogleCallback(w, r)
+	h.Auth.GoogleCallback(w, googleCallbackRequest(intruder.Host.ID+":reconnect:"+conn.ID, loginCookie(t, repos, intruder)))
 
 	if loc := w.Header().Get("Location"); loc != "/dashboard/calendars?error=calendar_not_found" {
 		t.Errorf("want calendar_not_found redirect, got %d %q", w.Code, loc)
