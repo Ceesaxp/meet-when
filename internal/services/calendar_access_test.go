@@ -227,8 +227,8 @@ func TestNotifySyncFailure_NonGoogleNoCalendarsShouldSendSyncFailedEmail(t *test
 	svc.notifySyncFailure(context.Background(), conn, ErrCalendarNoCalendars)
 
 	emails := notifier.emails()
-	if len(emails) != 1 || emails[0].kind != emailSyncFailed || emails[0].errMsg != NoCalendarsMessage {
-		t.Errorf("want one sync-failed email with the no-calendars message, got %+v", emails)
+	if want := "No calendars found for this account. Please check the account and reconnect it."; len(emails) != 1 || emails[0].kind != emailSyncFailed || emails[0].errMsg != want {
+		t.Errorf("want one sync-failed email with the provider-neutral no-calendars message, got %+v", emails)
 	}
 }
 

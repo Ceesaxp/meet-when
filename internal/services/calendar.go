@@ -374,8 +374,29 @@ func (s *CalendarService) RefreshConnectionCalendarList(ctx context.Context, hos
 
 // RefreshConnection is the manual "Refresh" action for a connection: it
 // re-enumerates the provider calendars, then runs a sync check over them.
+// The re-list outcome decides whether the sync runs:
+//   - ErrCalendarScope: the connection is marked failed as not granted
+//     access and no sync runs (it could otherwise flip back to synced);
+//   - ErrCalendarTransient: nothing is written and no sync runs, so an
+//     outage is not judged as, e.g., a connection with no calendars;
+//   - ErrCalendarNotFound is returned as is;
+//   - any other error is logged and the sync runs over the stored calendars.
+//
+// It never notifies the host; that is the background sync's job.
 func (s *CalendarService) RefreshConnection(ctx context.Context, hostID, connectionID string) error {
-	if _, err := s.RefreshConnectionCalendarList(ctx, hostID, connectionID); err != nil {
+	_, err := s.RefreshConnectionCalendarList(ctx, hostID, connectionID)
+	switch {
+	case errors.Is(err, ErrCalendarNotFound):
+		return err
+	case errors.Is(err, ErrCalendarScope):
+		if uerr := s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, ScopeNotGrantedMessage, nil); uerr != nil {
+			log.Printf("[CALENDAR] Could not mark connection %s failed after scope error: %v", connectionID, uerr)
+		}
+		return err
+	case errors.Is(err, ErrCalendarTransient):
+		log.Printf("[CALENDAR] TRANSIENT re-list failure for %s, leaving status unchanged: %v", connectionID, err)
+		return err
+	case err != nil:
 		log.Printf("[CALENDAR] re-list failed for %s: %v", connectionID, err)
 	}
 	return s.RefreshCalendarSync(ctx, hostID, connectionID)
@@ -400,7 +421,7 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 	// With no calendars there is nothing to read busy times from: reporting
 	// synced would hide that bookings are not being checked for conflicts.
 	if len(calendars) == 0 {
-		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, NoCalendarsMessage, nil)
+		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, noCalendarsMessage(conn.Provider), nil)
 		return ErrCalendarNoCalendars
 	}
 
@@ -413,9 +434,10 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 		if syncErr != nil && firstErr == nil {
 			firstErr = syncErr
 		}
-		// Auth and transient failures are connection-wide (shared token,
-		// provider outage): the remaining calendars would fail the same way.
-		if errors.Is(syncErr, ErrCalendarAuth) || errors.Is(syncErr, ErrCalendarTransient) {
+		// Auth, scope and transient failures are connection-wide (shared
+		// token or grant, provider outage): the remaining calendars would
+		// fail the same way.
+		if errors.Is(syncErr, ErrCalendarAuth) || errors.Is(syncErr, ErrCalendarTransient) || errors.Is(syncErr, ErrCalendarScope) {
 			break
 		}
 	}
@@ -427,10 +449,7 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 			log.Printf("[CALENDAR] TRANSIENT sync failure for connection %s, leaving status unchanged: %v", connectionID, firstErr)
 			return firstErr
 		}
-		errMsg := firstErr.Error()
-		if errors.Is(firstErr, ErrCalendarAuth) {
-			errMsg = "Authentication failed. Please reconnect your calendar."
-		}
+		errMsg := syncErrorMessage(firstErr)
 		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, errMsg, nil)
 		return firstErr
 	}
@@ -453,7 +472,30 @@ func CalendarAccessNotGranted(conn *models.CalendarConnection) bool {
 const (
 	NoCalendarsMessage     = "No calendars found. Please reconnect and allow MeetWhen to see your calendars."
 	ScopeNotGrantedMessage = "Calendar access not granted. Please reconnect and allow MeetWhen to see your calendars."
+	// noCalendarsAccountMessage is the no-calendars message for providers
+	// without a consent screen (CalDAV, iCloud).
+	noCalendarsAccountMessage = "No calendars found for this account. Please check the account and reconnect it."
 )
+
+// noCalendarsMessage is the host-facing message for a connection of the given
+// provider that has no calendars.
+func noCalendarsMessage(provider models.CalendarProvider) string {
+	if provider == models.CalendarProviderGoogle {
+		return NoCalendarsMessage
+	}
+	return noCalendarsAccountMessage
+}
+
+// syncErrorMessage is the host-facing sync_error for a failed sync.
+func syncErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrCalendarAuth):
+		return "Authentication failed. Please reconnect your calendar."
+	case errors.Is(err, ErrCalendarScope):
+		return ScopeNotGrantedMessage
+	}
+	return err.Error()
+}
 
 // syncProviderCalendar tests connectivity to a single calendar and records the
 // outcome on its provider_calendars row.
@@ -465,10 +507,7 @@ func (s *CalendarService) syncProviderCalendar(ctx context.Context, conn *models
 			log.Printf("[CALENDAR] TRANSIENT sync failure for provider calendar %s, leaving status unchanged: %v", pc.ID, err)
 			return err
 		}
-		errMsg := err.Error()
-		if errors.Is(err, ErrCalendarAuth) {
-			errMsg = "Authentication failed. Please reconnect your calendar."
-		}
+		errMsg := syncErrorMessage(err)
 		_ = s.repos.ProviderCalendar.UpdateSyncStatus(ctx, pc.ID, models.CalendarSyncStatusFailed, errMsg, nil)
 		return err
 	}
@@ -510,10 +549,7 @@ func (s *CalendarService) SyncCalendar(ctx context.Context, cal *models.Calendar
 			return syncErr
 		}
 		// Sync failed - update status
-		errMsg := syncErr.Error()
-		if errors.Is(syncErr, ErrCalendarAuth) {
-			errMsg = "Authentication failed. Please reconnect your calendar."
-		}
+		errMsg := syncErrorMessage(syncErr)
 		return s.repos.Calendar.UpdateSyncStatus(ctx, cal.ID, models.CalendarSyncStatusFailed, errMsg, nil)
 	}
 
@@ -566,10 +602,7 @@ func (s *CalendarService) GetBusyTimes(ctx context.Context, hostID string, start
 					log.Printf("[CALENDAR] TRANSIENT busy-times failure for provider calendar %s, leaving status unchanged: %v", pc.ID, pcErr)
 					continue
 				}
-				errMsg := pcErr.Error()
-				if errors.Is(pcErr, ErrCalendarAuth) {
-					errMsg = "Authentication failed. Please reconnect your calendar."
-				}
+				errMsg := syncErrorMessage(pcErr)
 				_ = s.repos.ProviderCalendar.UpdateSyncStatus(ctx, pc.ID, models.CalendarSyncStatusFailed, errMsg, nil)
 				log.Printf("Calendar sync failed for %s: %v", pc.ID, pcErr)
 			} else {
@@ -668,15 +701,8 @@ func (s *CalendarService) getGoogleBusyTimesMulti(ctx context.Context, conn *mod
 		}
 	}()
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, ErrCalendarAuth
-	}
-	if err := providerTransientStatusError("freeBusy", resp.StatusCode); err != nil {
+	if err := googleAPIError("freeBusy", resp); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("freeBusy request failed (%d): %s", resp.StatusCode, string(raw))
 	}
 
 	var result struct {
@@ -982,7 +1008,13 @@ func (s *CalendarService) refreshGoogleToken(ctx context.Context, cal *models.Ca
 		return nil // Token still valid
 	}
 
-	tokens, err := s.requestGoogleTokenWithRetry(ctx, cal)
+	var tokens *googleTokenResponse
+	var err error
+	if tokenRetryAllowed(ctx) {
+		tokens, err = s.requestGoogleTokenWithRetry(ctx, cal)
+	} else {
+		tokens, err = s.requestGoogleToken(ctx, cal)
+	}
 	if err != nil {
 		return err
 	}
@@ -997,6 +1029,21 @@ func (s *CalendarService) refreshGoogleToken(ctx context.Context, cal *models.Ca
 	}
 
 	return s.repos.Calendar.Update(ctx, cal)
+}
+
+// tokenRetryKey marks a context whose caller may wait out token-refresh
+// retries (the background sync); interactive paths such as public booking
+// make a single attempt.
+type tokenRetryKey struct{}
+
+// withTokenRetry returns ctx marked to allow token-refresh retries.
+func withTokenRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tokenRetryKey{}, true)
+}
+
+func tokenRetryAllowed(ctx context.Context) bool {
+	allowed, _ := ctx.Value(tokenRetryKey{}).(bool)
+	return allowed
 }
 
 // requestGoogleTokenWithRetry calls the token endpoint, retrying transient
@@ -1125,18 +1172,8 @@ func (s *CalendarService) listGoogleCalendars(ctx context.Context, conn *models.
 		}
 	}()
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, ErrCalendarAuth
-	}
-	if err := providerTransientStatusError("calendarList", resp.StatusCode); err != nil {
+	if err := googleAPIError("calendarList", resp); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		if isGoogleScopeInsufficient(resp.StatusCode, body) {
-			return nil, fmt.Errorf("%w: calendarList request failed (%d): %s", ErrCalendarScope, resp.StatusCode, string(body))
-		}
-		return nil, fmt.Errorf("calendarList request failed (%d): %s", resp.StatusCode, string(body))
 	}
 
 	var result struct {
@@ -1154,6 +1191,41 @@ func (s *CalendarService) listGoogleCalendars(ctx context.Context, conn *models.
 		out = append(out, it)
 	}
 	return out, nil
+}
+
+// googleAPIError classifies a non-200 Google Calendar API response, reading
+// its body: 401 is ErrCalendarAuth; retryable statuses and 403 rate limits
+// are ErrCalendarTransient; a 403 for a missing scope is ErrCalendarScope;
+// anything else is a plain error with the status and body. It returns nil
+// for 200.
+func googleAPIError(op string, resp *http.Response) error {
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ErrCalendarAuth
+	}
+	if err := providerTransientStatusError(op, resp.StatusCode); err != nil {
+		return err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if isGoogleRateLimited(resp.StatusCode, body) {
+		return fmt.Errorf("%w: %s rate limited (%d): %s", ErrCalendarTransient, op, resp.StatusCode, string(body))
+	}
+	if isGoogleScopeInsufficient(resp.StatusCode, body) {
+		return fmt.Errorf("%w: %s request failed (%d): %s", ErrCalendarScope, op, resp.StatusCode, string(body))
+	}
+	return fmt.Errorf("%s request failed (%d): %s", op, resp.StatusCode, string(body))
+}
+
+// isGoogleRateLimited reports whether a Google API response is the 403 sent
+// when a usage limit is exceeded, which clears with time.
+func isGoogleRateLimited(status int, body []byte) bool {
+	if status != http.StatusForbidden {
+		return false
+	}
+	b := string(body)
+	return strings.Contains(b, "rateLimitExceeded") || strings.Contains(b, "userRateLimitExceeded")
 }
 
 // isGoogleScopeInsufficient reports whether a Google API response is the 403
@@ -1271,7 +1343,7 @@ func (s *CalendarService) getGoogleBusyTimes(ctx context.Context, cal *models.Ca
 		"items": [{"id": "%s"}]
 	}`, start.Format(time.RFC3339), end.Format(time.RFC3339), cal.CalendarID)
 
-	req, _ := http.NewRequest("POST", s.googleAPIBase+"/freeBusy", strings.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, "POST", s.googleAPIBase+"/freeBusy", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -1285,11 +1357,8 @@ func (s *CalendarService) getGoogleBusyTimes(ctx context.Context, cal *models.Ca
 		}
 	}()
 
-	if err := providerTransientStatusError("freeBusy", resp.StatusCode); err != nil {
+	if err := googleAPIError("freeBusy", resp); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, ErrCalendarAuth
 	}
 
 	var result struct {
@@ -1540,7 +1609,7 @@ func (s *CalendarService) getCalDAVBusyTimes(ctx context.Context, cal *models.Ca
 		end.Format("20060102T150405Z"),
 	)
 
-	req, err := http.NewRequest("REPORT", cal.CalDAVURL, strings.NewReader(query))
+	req, err := http.NewRequestWithContext(ctx, "REPORT", cal.CalDAVURL, strings.NewReader(query))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -1550,7 +1619,7 @@ func (s *CalendarService) getCalDAVBusyTimes(ctx context.Context, cal *models.Ca
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("CalDAV request failed: %w", err)
+		return nil, providerTransportError("CalDAV REPORT", err)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -1560,6 +1629,9 @@ func (s *CalendarService) getCalDAVBusyTimes(ctx context.Context, cal *models.Ca
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrCalendarAuth
+	}
+	if err := providerTransientStatusError("CalDAV REPORT", resp.StatusCode); err != nil {
+		return nil, err
 	}
 
 	// Read and parse the response body
@@ -2155,7 +2227,7 @@ func (s *CalendarService) getCalDAVAgendaEvents(ctx context.Context, cal *models
 		end.Format("20060102T150405Z"),
 	)
 
-	req, err := http.NewRequest("REPORT", cal.CalDAVURL, strings.NewReader(query))
+	req, err := http.NewRequestWithContext(ctx, "REPORT", cal.CalDAVURL, strings.NewReader(query))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -2165,7 +2237,7 @@ func (s *CalendarService) getCalDAVAgendaEvents(ctx context.Context, cal *models
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("CalDAV request failed: %w", err)
+		return nil, providerTransportError("CalDAV REPORT", err)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -2175,6 +2247,9 @@ func (s *CalendarService) getCalDAVAgendaEvents(ctx context.Context, cal *models
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrCalendarAuth
+	}
+	if err := providerTransientStatusError("CalDAV REPORT", resp.StatusCode); err != nil {
+		return nil, err
 	}
 
 	body, err := io.ReadAll(resp.Body)

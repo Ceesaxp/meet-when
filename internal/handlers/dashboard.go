@@ -272,21 +272,41 @@ func (h *DashboardHandler) RefreshCalendarSync(w http.ResponseWriter, r *http.Re
 		services.AssignColors([]*models.CalendarConnection{conn})
 		services.AssignProviderCalendarColors(conn.Calendars)
 
-		h.handlers.renderPartial(w, "calendar_card_partial.html", map[string]interface{}{
+		data := map[string]interface{}{
 			"Calendar":          conn,
 			"Palette":           paletteData,
 			"DefaultCalendarID": derefString(host.Host.DefaultCalendarID),
-		})
+		}
+		// A transient failure writes no status, so the card would look
+		// unchanged; tell the host why. Scope and other failures show
+		// through the card's sync error.
+		if errors.Is(err, services.ErrCalendarTransient) {
+			data["RefreshNotice"] = refreshUnavailableNotice
+		}
+		h.handlers.renderPartial(w, "calendar_card_partial.html", data)
 		return
 	}
 
 	if err != nil {
 		log.Printf("Calendar sync refresh failed for %s: %v", connectionID, err)
-		h.handlers.redirect(w, r, "/dashboard/calendars?error=sync_failed")
-		return
 	}
+	h.handlers.redirect(w, r, refreshRedirect(err))
+}
 
-	h.handlers.redirect(w, r, "/dashboard/calendars?success=sync_complete")
+const refreshUnavailableNotice = "Couldn't reach your calendar provider just now. Nothing was changed; we'll keep retrying in the background."
+
+// refreshRedirect returns where to send the user after a non-HTMX manual
+// refresh, carrying a code for the outcome.
+func refreshRedirect(err error) string {
+	switch {
+	case err == nil:
+		return "/dashboard/calendars?success=sync_complete"
+	case errors.Is(err, services.ErrCalendarScope):
+		return "/dashboard/calendars?error=" + calendarScopeMissingCode
+	case errors.Is(err, services.ErrCalendarTransient):
+		return "/dashboard/calendars?error=sync_unavailable"
+	}
+	return "/dashboard/calendars?error=sync_failed"
 }
 
 // ToggleSubCalendarPoll toggles whether a provider calendar contributes its

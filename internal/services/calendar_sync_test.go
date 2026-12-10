@@ -85,10 +85,11 @@ func (h *syncHarness) connection(t *testing.T) *models.CalendarConnection {
 	return conn
 }
 
-// cycle runs one sync-loop iteration for the connection.
+// cycle runs one sync-loop iteration for the connection, with the
+// background sync's permission to retry token refreshes.
 func (h *syncHarness) cycle(t *testing.T) error {
 	t.Helper()
-	return h.svc.syncCalendar(context.Background(), h.connection(t))
+	return h.svc.syncCalendar(withTokenRetry(context.Background()), h.connection(t))
 }
 
 // expireToken forces the next cycle to refresh the token again.

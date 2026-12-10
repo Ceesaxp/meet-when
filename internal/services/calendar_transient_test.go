@@ -28,8 +28,10 @@ var (
 // fakeGoogle is a scripted Google token + freeBusy server. Token replies are
 // served in order; the last reply repeats once the script is exhausted.
 type fakeGoogle struct {
-	tokenReplies  []tokenReply
-	tokenHits     atomic.Int32
+	tokenReplies []tokenReply
+	tokenHits    atomic.Int32
+	// tokenHit, if set, receives a non-blocking signal on each token request.
+	tokenHit      chan struct{}
 	freeBusyReply tokenReply
 	freeBusyHits  atomic.Int32
 	// calendarListReply answers calendarList; unset means 404.
@@ -41,6 +43,12 @@ func (f *fakeGoogle) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		n := int(f.tokenHits.Add(1)) - 1
+		if f.tokenHit != nil {
+			select {
+			case f.tokenHit <- struct{}{}:
+			default:
+			}
+		}
 		if n >= len(f.tokenReplies) {
 			n = len(f.tokenReplies) - 1
 		}
@@ -173,7 +181,7 @@ func TestRefreshGoogleToken_ShouldRetryTransientFailureAndSucceed(t *testing.T) 
 	repos, cal := newGoogleFakeCalendarService(t, fake.handler())
 	_, conn := seedExpiredGoogleConnection(t, repos, 0)
 
-	if err := cal.refreshGoogleToken(context.Background(), conn); err != nil {
+	if err := cal.refreshGoogleToken(withTokenRetry(context.Background()), conn); err != nil {
 		t.Fatalf("want success after one retry, got %v", err)
 	}
 	if got := fake.tokenHits.Load(); got != 2 {
@@ -189,7 +197,7 @@ func TestRefreshGoogleToken_ShouldGiveUpAfterThreeTransientAttempts(t *testing.T
 	repos, cal := newGoogleFakeCalendarService(t, fake.handler())
 	_, conn := seedExpiredGoogleConnection(t, repos, 0)
 
-	err := cal.refreshGoogleToken(context.Background(), conn)
+	err := cal.refreshGoogleToken(withTokenRetry(context.Background()), conn)
 
 	if !errors.Is(err, ErrCalendarTransient) {
 		t.Fatalf("want ErrCalendarTransient, got %v", err)
@@ -205,7 +213,7 @@ func TestRefreshGoogleToken_ShouldNotRetryAuthOrOtherErrors(t *testing.T) {
 		repos, cal := newGoogleFakeCalendarService(t, fake.handler())
 		_, conn := seedExpiredGoogleConnection(t, repos, 0)
 
-		_ = cal.refreshGoogleToken(context.Background(), conn)
+		_ = cal.refreshGoogleToken(withTokenRetry(context.Background()), conn)
 
 		if got := fake.tokenHits.Load(); got != 1 {
 			t.Errorf("reply %s: want 1 token endpoint hit, got %d", reply.body, got)
@@ -218,7 +226,7 @@ func TestRefreshGoogleToken_ShouldStopRetryingWhenContextCancelled(t *testing.T)
 	repos, cal := newGoogleFakeCalendarService(t, fake.handler())
 	cal.tokenRetryBackoff = []time.Duration{time.Hour, time.Hour}
 	_, conn := seedExpiredGoogleConnection(t, repos, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(withTokenRetry(context.Background()), 50*time.Millisecond)
 	defer cancel()
 
 	started := time.Now()

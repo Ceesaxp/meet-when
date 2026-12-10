@@ -98,13 +98,16 @@ func (s *CalendarSyncService) run() {
 
 // syncAllCalendars fetches all calendar connections and syncs each one
 func (s *CalendarSyncService) syncAllCalendars() {
-	ctx := context.Background()
+	ctx, cancel := s.cycleContext()
+	defer cancel()
 
 	connections, err := s.calendar.GetAllCalendars(ctx)
 	if err != nil {
 		log.Printf("[CALENDAR_SYNC] Error fetching calendars: %v", err)
 		return
 	}
+
+	s.pruneState(connections)
 
 	if len(connections) == 0 {
 		return
@@ -117,6 +120,10 @@ func (s *CalendarSyncService) syncAllCalendars() {
 	transientCount := 0
 
 	for _, conn := range connections {
+		if ctx.Err() != nil {
+			log.Printf("[CALENDAR_SYNC] Stopping mid-cycle: %v", ctx.Err())
+			break
+		}
 		// A scope-blocked connection that is no longer failed in the DB was
 		// repaired by a reconnect: drop the block so it re-lists and syncs now.
 		if conn.SyncStatus != models.CalendarSyncStatusFailed {
@@ -131,6 +138,14 @@ func (s *CalendarSyncService) syncAllCalendars() {
 			if errors.Is(err, ErrCalendarScope) {
 				s.handleScopeFailure(ctx, conn, err)
 				failCount++
+				continue
+			}
+			// A provider outage during the re-list counts toward the
+			// transient threshold; syncing now would judge the connection on
+			// a list that could not be refreshed (e.g. as having no calendars).
+			if errors.Is(err, ErrCalendarTransient) {
+				s.handleTransientFailure(ctx, conn, err)
+				transientCount++
 				continue
 			}
 			if err != nil {
@@ -163,6 +178,21 @@ func (s *CalendarSyncService) syncAllCalendars() {
 	log.Printf("[CALENDAR_SYNC] Sync complete: %d succeeded, %d failed, %d transient", successCount, failCount, transientCount)
 }
 
+// cycleContext returns the context for one sync cycle: it allows token
+// refresh retries and is cancelled when Stop is called, so a retry backoff
+// does not hold up shutdown.
+func (s *CalendarSyncService) cycleContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(withTokenRetry(context.Background()))
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // syncCalendar syncs a single calendar connection (i.e. all its
 // provider_calendars) and detects failure transitions.
 func (s *CalendarSyncService) syncCalendar(ctx context.Context, conn *models.CalendarConnection) error {
@@ -186,21 +216,22 @@ func (s *CalendarSyncService) syncCalendar(ctx context.Context, conn *models.Cal
 
 // handleTransientFailure counts a transient failure and, once the
 // connection has been unreachable for transientAlertAfter consecutive
-// cycles, marks it failed and notifies the host. The notification is gated on
-// the status loaded from the DB this cycle, so it is sent once per outage and
-// not again after a restart.
+// cycles, marks it failed and notifies the host. Both are gated on the status
+// loaded from the DB this cycle, so the alert is sent once per outage, not
+// again after a restart, and never replaces an existing failure.
 func (s *CalendarSyncService) handleTransientFailure(ctx context.Context, conn *models.CalendarConnection, err error) {
 	n := s.incrementTransientFailures(conn.ID)
 	log.Printf("[CALENDAR_SYNC] TRANSIENT failure %d/%d for connection %s: %v", n, s.transientAlertAfter, conn.ID, err)
-	if n != s.transientAlertAfter {
+	// A connection already failed (e.g. revoked auth) keeps its more
+	// specific error; the host has been told about it already.
+	if n != s.transientAlertAfter || conn.SyncStatus == models.CalendarSyncStatusFailed {
 		return
 	}
-	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, transientOutageMessage); uerr != nil {
+	msg := transientOutageMessage(conn.Provider)
+	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, msg); uerr != nil {
 		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after prolonged outage: %v", conn.ID, uerr)
 	}
-	if conn.SyncStatus != models.CalendarSyncStatusFailed {
-		s.notifyHost(ctx, conn, transientOutageMessage)
-	}
+	s.notifyHost(ctx, conn, msg)
 }
 
 // handleScopeFailure marks a connection whose grant lacks calendar read
@@ -220,7 +251,36 @@ func (s *CalendarSyncService) handleScopeFailure(ctx context.Context, conn *mode
 	s.relistNotBefore[conn.ID] = s.now().Add(s.scopeRelistBackoff)
 }
 
-const transientOutageMessage = "Google Calendar has been unreachable for 45+ minutes; we will keep retrying."
+// transientOutageMessage is the host-facing message for a connection whose
+// provider has been unreachable for transientAlertAfter cycles.
+func transientOutageMessage(provider models.CalendarProvider) string {
+	if provider == models.CalendarProviderGoogle {
+		return "Google Calendar has been unreachable for 45+ minutes; we will keep retrying."
+	}
+	return "Your calendar server has been unreachable for 45+ minutes; we will keep retrying."
+}
+
+// pruneState forgets per-connection state for connections that no longer
+// exist, so the maps do not grow with every deleted connection.
+func (s *CalendarSyncService) pruneState(connections []*models.CalendarConnection) {
+	live := make(map[string]struct{}, len(connections))
+	for _, c := range connections {
+		live[c.ID] = struct{}{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	deleteKeysNotIn(s.transientFailures, live)
+	deleteKeysNotIn(s.relistNotBefore, live)
+	deleteKeysNotIn(s.lastRelisted, live)
+}
+
+func deleteKeysNotIn[V any](m map[string]V, keep map[string]struct{}) {
+	for k := range m {
+		if _, ok := keep[k]; !ok {
+			delete(m, k)
+		}
+	}
+}
 
 func (s *CalendarSyncService) incrementTransientFailures(connectionID string) int {
 	s.mu.Lock()
@@ -296,7 +356,7 @@ func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models
 	case errors.Is(syncErr, ErrCalendarAuth):
 		errMsg = "Authentication expired. Please reconnect your calendar."
 	case errors.Is(syncErr, ErrCalendarNoCalendars):
-		errMsg = NoCalendarsMessage
+		errMsg = noCalendarsMessage(cal.Provider)
 	}
 	s.notifyHost(ctx, cal, errMsg)
 }
