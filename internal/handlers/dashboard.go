@@ -202,7 +202,7 @@ func (h *DashboardHandler) DisconnectConferencing(w http.ResponseWriter, r *http
 
 	hostID := host.Host.ID
 	h.handlers.services.AuditLog.Log(r.Context(), host.Tenant.ID, &hostID, "conferencing.disconnected", "conferencing", "",
-		models.JSONMap{"provider": string(provider)}, r.RemoteAddr)
+		models.JSONMap{"provider": string(provider)}, clientIP(r))
 
 	h.handlers.redirect(w, r, "/dashboard/calendars?success=zoom_disconnected")
 }
