@@ -343,7 +343,7 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 	// With no calendars there is nothing to read busy times from: reporting
 	// synced would hide that bookings are not being checked for conflicts.
 	if len(calendars) == 0 {
-		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, noCalendarsMessage, nil)
+		_ = s.repos.Calendar.UpdateSyncStatus(ctx, connectionID, models.CalendarSyncStatusFailed, NoCalendarsMessage, nil)
 		return ErrCalendarNoCalendars
 	}
 
@@ -384,8 +384,8 @@ func (s *CalendarService) RefreshCalendarSync(ctx context.Context, hostID, conne
 
 // Host-facing messages for connections that cannot read calendars.
 const (
-	noCalendarsMessage     = "No calendars found. Please reconnect and allow MeetWhen to see your calendars."
-	scopeNotGrantedMessage = "Calendar access not granted. Please reconnect and allow MeetWhen to see your calendars."
+	NoCalendarsMessage     = "No calendars found. Please reconnect and allow MeetWhen to see your calendars."
+	ScopeNotGrantedMessage = "Calendar access not granted. Please reconnect and allow MeetWhen to see your calendars."
 )
 
 // syncProviderCalendar tests connectivity to a single calendar and records the

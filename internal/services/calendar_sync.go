@@ -201,11 +201,11 @@ func (s *CalendarSyncService) handleTransientFailure(ctx context.Context, conn *
 // scopeRelistBackoff.
 func (s *CalendarSyncService) handleScopeFailure(ctx context.Context, conn *models.CalendarConnection, err error) {
 	log.Printf("[CALENDAR_SYNC] calendar access not granted for connection %s, pausing re-list for %v: %v", conn.ID, s.scopeRelistBackoff, err)
-	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, scopeNotGrantedMessage); uerr != nil {
+	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, ScopeNotGrantedMessage); uerr != nil {
 		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after scope error: %v", conn.ID, uerr)
 	}
 	if conn.SyncStatus != models.CalendarSyncStatusFailed {
-		s.notifyHost(ctx, conn, scopeNotGrantedMessage)
+		s.notifyHost(ctx, conn, ScopeNotGrantedMessage)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -267,9 +267,9 @@ func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models
 	case errors.Is(syncErr, ErrCalendarAuth):
 		errMsg = "Authentication expired. Please reconnect your calendar."
 	case errors.Is(syncErr, ErrCalendarScope):
-		errMsg = scopeNotGrantedMessage
+		errMsg = ScopeNotGrantedMessage
 	case errors.Is(syncErr, ErrCalendarNoCalendars):
-		errMsg = noCalendarsMessage
+		errMsg = NoCalendarsMessage
 	}
 	s.notifyHost(ctx, cal, errMsg)
 }
