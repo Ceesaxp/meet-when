@@ -27,7 +27,11 @@ type CalendarSyncService struct {
 	stopCh       chan struct{}
 	wg           sync.WaitGroup
 	lastRelisted map[string]time.Time // connection ID -> last refreshed-list time
-	mu           sync.Mutex
+	// transientFailures counts consecutive transient sync failures per
+	// connection ID; transientAlertAfter is the count that triggers an alert.
+	transientFailures   map[string]int
+	transientAlertAfter int
+	mu                  sync.Mutex
 }
 
 // NewCalendarSyncService creates a new calendar sync service
@@ -40,6 +44,9 @@ func NewCalendarSyncService(calendar *CalendarService, email *EmailService, repo
 		relistEvery:  60 * time.Minute, // Re-enumerate provider calendar lists hourly
 		stopCh:       make(chan struct{}),
 		lastRelisted: make(map[string]time.Time),
+		// 3 cycles x 15 minutes: matches the outage message below.
+		transientFailures:   make(map[string]int),
+		transientAlertAfter: 3,
 	}
 }
 
@@ -94,6 +101,7 @@ func (s *CalendarSyncService) syncAllCalendars() {
 
 	successCount := 0
 	failCount := 0
+	transientCount := 0
 
 	for _, conn := range connections {
 		// Periodically re-list calendars to pick up additions/removals at the
@@ -107,7 +115,9 @@ func (s *CalendarSyncService) syncAllCalendars() {
 		}
 
 		err := s.syncCalendar(ctx, conn)
-		if err != nil {
+		if errors.Is(err, ErrCalendarTransient) {
+			transientCount++
+		} else if err != nil {
 			failCount++
 			log.Printf("[CALENDAR_SYNC] Failed to sync connection %s (%s): %v", conn.ID, conn.Name, err)
 		} else {
@@ -115,7 +125,7 @@ func (s *CalendarSyncService) syncAllCalendars() {
 		}
 	}
 
-	log.Printf("[CALENDAR_SYNC] Sync complete: %d succeeded, %d failed", successCount, failCount)
+	log.Printf("[CALENDAR_SYNC] Sync complete: %d succeeded, %d failed, %d transient", successCount, failCount, transientCount)
 }
 
 // syncCalendar syncs a single calendar connection (i.e. all its
@@ -125,12 +135,52 @@ func (s *CalendarSyncService) syncCalendar(ctx context.Context, conn *models.Cal
 
 	err := s.calendar.RefreshCalendarSync(ctx, conn.HostID, conn.ID)
 
+	if errors.Is(err, ErrCalendarTransient) {
+		s.handleTransientFailure(ctx, conn, err)
+		return err
+	}
+	s.resetTransientFailures(conn.ID)
+
 	// Detect transition to failed state: send one-time email notification
 	if err != nil && previousStatus != models.CalendarSyncStatusFailed {
 		s.notifySyncFailure(ctx, conn, err)
 	}
 
 	return err
+}
+
+// handleTransientFailure counts a transient failure and, once the
+// connection has been unreachable for transientAlertAfter consecutive
+// cycles, marks it failed and notifies the host. The notification is gated on
+// the status loaded from the DB this cycle, so it is sent once per outage and
+// not again after a restart.
+func (s *CalendarSyncService) handleTransientFailure(ctx context.Context, conn *models.CalendarConnection, err error) {
+	n := s.incrementTransientFailures(conn.ID)
+	log.Printf("[CALENDAR_SYNC] TRANSIENT failure %d/%d for connection %s: %v", n, s.transientAlertAfter, conn.ID, err)
+	if n != s.transientAlertAfter {
+		return
+	}
+	if uerr := s.calendar.UpdateSyncStatus(ctx, conn.ID, models.CalendarSyncStatusFailed, transientOutageMessage); uerr != nil {
+		log.Printf("[CALENDAR_SYNC] Could not mark connection %s failed after prolonged outage: %v", conn.ID, uerr)
+	}
+	if conn.SyncStatus != models.CalendarSyncStatusFailed {
+		s.notifyHost(ctx, conn, transientOutageMessage)
+	}
+}
+
+const transientOutageMessage = "Google Calendar has been unreachable for 45+ minutes; we will keep retrying."
+
+func (s *CalendarSyncService) incrementTransientFailures(connectionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.transientFailures[connectionID]++
+	return s.transientFailures[connectionID]
+}
+
+func (s *CalendarSyncService) resetTransientFailures(connectionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.transientFailures, connectionID)
 }
 
 // shouldRelist reports whether this connection's calendar list is due for
@@ -153,15 +203,19 @@ func (s *CalendarSyncService) markRelisted(connectionID string) {
 
 // notifySyncFailure sends a one-time email to the host when a calendar transitions to failed
 func (s *CalendarSyncService) notifySyncFailure(ctx context.Context, cal *models.CalendarConnection, syncErr error) {
+	errMsg := syncErr.Error()
+	if errors.Is(syncErr, ErrCalendarAuth) {
+		errMsg = "Authentication expired. Please reconnect your calendar."
+	}
+	s.notifyHost(ctx, cal, errMsg)
+}
+
+// notifyHost emails the connection's host that its calendar sync failed.
+func (s *CalendarSyncService) notifyHost(ctx context.Context, cal *models.CalendarConnection, errMsg string) {
 	host, err := s.repos.Host.GetByID(ctx, cal.HostID)
 	if err != nil || host == nil {
 		log.Printf("[CALENDAR_SYNC] Could not load host %s for sync failure notification: %v", cal.HostID, err)
 		return
-	}
-
-	errMsg := syncErr.Error()
-	if errors.Is(syncErr, ErrCalendarAuth) {
-		errMsg = "Authentication expired. Please reconnect your calendar."
 	}
 
 	log.Printf("[CALENDAR_SYNC] Calendar %s (%s) transitioned to failed for host %s, sending notification", cal.ID, cal.Name, host.Email)

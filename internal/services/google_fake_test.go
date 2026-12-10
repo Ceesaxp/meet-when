@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/meet-when/meet-when/internal/repository"
 )
@@ -20,5 +21,6 @@ func newGoogleFakeCalendarService(t *testing.T, handler http.Handler) (*reposito
 	cal.httpClient = srv.Client()
 	cal.googleTokenURL = srv.URL + "/token"
 	cal.googleAPIBase = srv.URL + "/calendar/v3"
+	cal.tokenRetryBackoff = []time.Duration{0, 0}
 	return repos, cal
 }
