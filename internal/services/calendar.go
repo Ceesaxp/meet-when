@@ -26,15 +26,21 @@ var (
 
 // CalendarService handles calendar operations
 type CalendarService struct {
-	cfg   *config.Config
-	repos *repository.Repositories
+	cfg            *config.Config
+	repos          *repository.Repositories
+	httpClient     *http.Client
+	googleTokenURL string
+	googleAPIBase  string
 }
 
 // NewCalendarService creates a new calendar service
 func NewCalendarService(cfg *config.Config, repos *repository.Repositories) *CalendarService {
 	return &CalendarService{
-		cfg:   cfg,
-		repos: repos,
+		cfg:            cfg,
+		repos:          repos,
+		httpClient:     http.DefaultClient,
+		googleTokenURL: "https://oauth2.googleapis.com/token",
+		googleAPIBase:  "https://www.googleapis.com/calendar/v3",
 	}
 }
 
@@ -496,7 +502,7 @@ func (s *CalendarService) busyTimesForConnection(ctx context.Context, conn *mode
 // getGoogleBusyTimesMulti issues a single freeBusy request covering multiple
 // calendar IDs and returns the busy slots keyed by calendar id.
 func (s *CalendarService) getGoogleBusyTimesMulti(ctx context.Context, conn *models.CalendarConnection, calendarIDs []string, start, end time.Time) (map[string][]models.TimeSlot, error) {
-	if err := s.refreshGoogleToken(conn); err != nil {
+	if err := s.refreshGoogleToken(ctx, conn); err != nil {
 		return nil, err
 	}
 	if len(calendarIDs) == 0 {
@@ -519,11 +525,11 @@ func (s *CalendarService) getGoogleBusyTimesMulti(ctx context.Context, conn *mod
 		return nil, err
 	}
 
-	req, _ := http.NewRequestWithContext(ctx, "POST", "https://www.googleapis.com/calendar/v3/freeBusy", strings.NewReader(string(body)))
+	req, _ := http.NewRequestWithContext(ctx, "POST", s.googleAPIBase+"/freeBusy", strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer "+conn.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -809,8 +815,8 @@ func (s *CalendarService) exchangeGoogleAuthCode(code, redirectURI string) (*goo
 		code, s.cfg.OAuth.Google.ClientID, s.cfg.OAuth.Google.ClientSecret, redirectURI,
 	)
 
-	resp, err := http.Post(
-		"https://oauth2.googleapis.com/token",
+	resp, err := s.httpClient.Post(
+		s.googleTokenURL,
 		"application/x-www-form-urlencoded",
 		strings.NewReader(data),
 	)
@@ -836,7 +842,7 @@ func (s *CalendarService) exchangeGoogleAuthCode(code, redirectURI string) (*goo
 	return &tokens, nil
 }
 
-func (s *CalendarService) refreshGoogleToken(cal *models.CalendarConnection) error {
+func (s *CalendarService) refreshGoogleToken(ctx context.Context, cal *models.CalendarConnection) error {
 	// Use UTC for consistent timezone comparison (TokenExpiry is always stored in UTC)
 	// Nil expiry means unknown/expired — always refresh in that case
 	if cal.TokenExpiry != nil && time.Now().UTC().Before(cal.TokenExpiry.Add(-5*time.Minute)) {
@@ -848,11 +854,12 @@ func (s *CalendarService) refreshGoogleToken(cal *models.CalendarConnection) err
 		cal.RefreshToken, s.cfg.OAuth.Google.ClientID, s.cfg.OAuth.Google.ClientSecret,
 	)
 
-	resp, err := http.Post(
-		"https://oauth2.googleapis.com/token",
-		"application/x-www-form-urlencoded",
-		strings.NewReader(data),
-	)
+	req, err := http.NewRequestWithContext(ctx, "POST", s.googleTokenURL, strings.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -882,7 +889,7 @@ func (s *CalendarService) refreshGoogleToken(cal *models.CalendarConnection) err
 		cal.RefreshToken = tokens.RefreshToken
 	}
 
-	return s.repos.Calendar.Update(context.Background(), cal)
+	return s.repos.Calendar.Update(ctx, cal)
 }
 
 // googleCalendarListItem mirrors the relevant fields of a Google CalendarList
@@ -901,14 +908,14 @@ type googleCalendarListItem struct {
 // listGoogleCalendars returns every CalendarList entry for the connected
 // Google account. Hidden and deleted calendars are filtered out.
 func (s *CalendarService) listGoogleCalendars(ctx context.Context, conn *models.CalendarConnection) ([]googleCalendarListItem, error) {
-	if err := s.refreshGoogleToken(conn); err != nil {
+	if err := s.refreshGoogleToken(ctx, conn); err != nil {
 		return nil, err
 	}
 
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", s.googleAPIBase+"/users/me/calendarList?maxResults=250", nil)
 	req.Header.Set("Authorization", "Bearer "+conn.AccessToken)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1037,7 +1044,7 @@ func (s *CalendarService) busyTimesForProviderCalendar(ctx context.Context, conn
 }
 
 func (s *CalendarService) getGoogleBusyTimes(ctx context.Context, cal *models.CalendarConnection, start, end time.Time) ([]models.TimeSlot, error) {
-	if err := s.refreshGoogleToken(cal); err != nil {
+	if err := s.refreshGoogleToken(ctx, cal); err != nil {
 		return nil, err
 	}
 
@@ -1048,11 +1055,11 @@ func (s *CalendarService) getGoogleBusyTimes(ctx context.Context, cal *models.Ca
 		"items": [{"id": "%s"}]
 	}`, start.Format(time.RFC3339), end.Format(time.RFC3339), cal.CalendarID)
 
-	req, _ := http.NewRequest("POST", "https://www.googleapis.com/calendar/v3/freeBusy", strings.NewReader(body))
+	req, _ := http.NewRequest("POST", s.googleAPIBase+"/freeBusy", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1091,7 +1098,7 @@ func (s *CalendarService) getGoogleBusyTimes(ctx context.Context, cal *models.Ca
 }
 
 func (s *CalendarService) createGoogleEvent(ctx context.Context, cal *models.CalendarConnection, input *CalendarEventInput) (string, string, error) {
-	if err := s.refreshGoogleToken(cal); err != nil {
+	if err := s.refreshGoogleToken(ctx, cal); err != nil {
 		return "", "", err
 	}
 
@@ -1139,13 +1146,13 @@ func (s *CalendarService) createGoogleEvent(ctx context.Context, cal *models.Cal
 	}
 
 	body, _ := json.Marshal(event)
-	eventsURL := fmt.Sprintf("https://www.googleapis.com/calendar/v3/calendars/%s/events?conferenceDataVersion=1&sendUpdates=all", url.PathEscape(cal.CalendarID))
+	eventsURL := fmt.Sprintf("%s/calendars/%s/events?conferenceDataVersion=1&sendUpdates=all", s.googleAPIBase, url.PathEscape(cal.CalendarID))
 
 	req, _ := http.NewRequest("POST", eventsURL, strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return "", "", err
 	}
@@ -1186,7 +1193,7 @@ func (s *CalendarService) createGoogleEvent(ctx context.Context, cal *models.Cal
 // a partial input never blanks them. Reschedule uses delete+recreate (not this
 // path), so patching the time here is safe.
 func (s *CalendarService) updateGoogleEvent(ctx context.Context, cal *models.CalendarConnection, input *CalendarEventInput) (string, error) {
-	if err := s.refreshGoogleToken(cal); err != nil {
+	if err := s.refreshGoogleToken(ctx, cal); err != nil {
 		return "", err
 	}
 
@@ -1219,14 +1226,14 @@ func (s *CalendarService) updateGoogleEvent(ctx context.Context, cal *models.Cal
 	}
 
 	body, _ := json.Marshal(patch)
-	patchURL := fmt.Sprintf("https://www.googleapis.com/calendar/v3/calendars/%s/events/%s?sendUpdates=all",
-		url.PathEscape(cal.CalendarID), url.PathEscape(input.EventID))
+	patchURL := fmt.Sprintf("%s/calendars/%s/events/%s?sendUpdates=all",
+		s.googleAPIBase, url.PathEscape(cal.CalendarID), url.PathEscape(input.EventID))
 
 	req, _ := http.NewRequest("PATCH", patchURL, strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -1245,15 +1252,15 @@ func (s *CalendarService) updateGoogleEvent(ctx context.Context, cal *models.Cal
 }
 
 func (s *CalendarService) deleteGoogleEvent(ctx context.Context, cal *models.CalendarConnection, eventID string) error {
-	if err := s.refreshGoogleToken(cal); err != nil {
+	if err := s.refreshGoogleToken(ctx, cal); err != nil {
 		return err
 	}
 
-	deleteURL := fmt.Sprintf("https://www.googleapis.com/calendar/v3/calendars/%s/events/%s?sendUpdates=all", url.PathEscape(cal.CalendarID), eventID)
+	deleteURL := fmt.Sprintf("%s/calendars/%s/events/%s?sendUpdates=all", s.googleAPIBase, url.PathEscape(cal.CalendarID), eventID)
 	req, _ := http.NewRequest("DELETE", deleteURL, nil)
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1276,7 +1283,7 @@ func (s *CalendarService) validateCalDAVConnection(url, username, password strin
 	req, _ := http.NewRequest("OPTIONS", url, nil)
 	req.SetBasicAuth(username, password)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1322,7 +1329,7 @@ func (s *CalendarService) getCalDAVBusyTimes(ctx context.Context, cal *models.Ca
 	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
 	req.Header.Set("Depth", "1")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("CalDAV request failed: %w", err)
 	}
@@ -1688,7 +1695,7 @@ END:VCALENDAR`,
 	req.SetBasicAuth(cal.CalDAVUsername, cal.CalDAVPassword)
 	req.Header.Set("Content-Type", "text/calendar")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -1710,7 +1717,7 @@ func (s *CalendarService) deleteCalDAVEvent(ctx context.Context, cal *models.Cal
 	req, _ := http.NewRequest("DELETE", eventURL, nil)
 	req.SetBasicAuth(cal.CalDAVUsername, cal.CalDAVPassword)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1822,7 +1829,7 @@ func sortAgendaEvents(events []AgendaEvent) {
 
 // getGoogleAgendaEvents fetches events from Google Calendar for the agenda view
 func (s *CalendarService) getGoogleAgendaEvents(ctx context.Context, cal *models.CalendarConnection, start, end time.Time) ([]AgendaEvent, error) {
-	if err := s.refreshGoogleToken(cal); err != nil {
+	if err := s.refreshGoogleToken(ctx, cal); err != nil {
 		return nil, err
 	}
 
@@ -1830,7 +1837,8 @@ func (s *CalendarService) getGoogleAgendaEvents(ctx context.Context, cal *models
 	// CalendarID must be URL-encoded as it often contains @ (email addresses)
 	// Times must use UTC with Z suffix to avoid + in query params (+ becomes space)
 	eventsURL := fmt.Sprintf(
-		"https://www.googleapis.com/calendar/v3/calendars/%s/events?timeMin=%s&timeMax=%s&singleEvents=true&orderBy=startTime",
+		"%s/calendars/%s/events?timeMin=%s&timeMax=%s&singleEvents=true&orderBy=startTime",
+		s.googleAPIBase,
 		url.PathEscape(cal.CalendarID),
 		start.UTC().Format(time.RFC3339),
 		end.UTC().Format(time.RFC3339),
@@ -1839,7 +1847,7 @@ func (s *CalendarService) getGoogleAgendaEvents(ctx context.Context, cal *models
 	req, _ := http.NewRequest("GET", eventsURL, nil)
 	req.Header.Set("Authorization", "Bearer "+cal.AccessToken)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1936,7 +1944,7 @@ func (s *CalendarService) getCalDAVAgendaEvents(ctx context.Context, cal *models
 	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
 	req.Header.Set("Depth", "1")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("CalDAV request failed: %w", err)
 	}

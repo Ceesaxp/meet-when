@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +133,8 @@ func TestGetBusyTimes_SkipsCalendarsWithPollBusyFalse(t *testing.T) {
 	// Mock Google freeBusy server. We assert that only the polled calendar id
 	// appears in the request and that the busy slot it returns is included.
 	var seenItems []string
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/calendar/v3/freeBusy", func(w http.ResponseWriter, r *http.Request) {
 		body := readReqBody(r)
 		// Crude but sufficient: the freeBusy request body is JSON and we just
 		// look for the calendar IDs in the items array.
@@ -145,21 +145,9 @@ func TestGetBusyTimes_SkipsCalendarsWithPollBusyFalse(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"calendars":{"work@example.com":{"busy":[{"start":"2026-01-01T10:00:00Z","end":"2026-01-01T11:00:00Z"}]}}}`))
-	}))
-	defer mock.Close()
+	})
 
-	// Re-route Google's freebusy endpoint to the mock. The CalendarService uses
-	// the literal URL from the source, so we patch it with a temporary
-	// transport. Easier: temporarily install a httpmock-like roundtripper.
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = &mockTransport{base: origTransport, redirect: map[string]string{
-		"https://www.googleapis.com/calendar/v3/freeBusy": mock.URL + "/freeBusy",
-	}}
-	defer func() { http.DefaultTransport = origTransport }()
-	http.DefaultClient = &http.Client{Transport: http.DefaultTransport}
-	defer func() { http.DefaultClient = &http.Client{} }()
-
-	_, repos, cal := setupServiceTestDB(t)
+	repos, cal := newGoogleFakeCalendarService(t, mux)
 	host, conn := seedHostAndConnection(t, repos, models.CalendarProviderGoogle, "tok", "")
 
 	ctx := context.Background()
@@ -194,22 +182,14 @@ func TestGetBusyTimes_SkipsCalendarsWithPollBusyFalse(t *testing.T) {
 // the same connection cause one freeBusy request, not two.
 func TestGetBusyTimes_GroupsCallsByConnection(t *testing.T) {
 	calls := 0
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/calendar/v3/freeBusy", func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"calendars":{}}`))
-	}))
-	defer mock.Close()
+	})
 
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = &mockTransport{base: origTransport, redirect: map[string]string{
-		"https://www.googleapis.com/calendar/v3/freeBusy": mock.URL + "/freeBusy",
-	}}
-	defer func() { http.DefaultTransport = origTransport }()
-	http.DefaultClient = &http.Client{Transport: http.DefaultTransport}
-	defer func() { http.DefaultClient = &http.Client{} }()
-
-	_, repos, cal := setupServiceTestDB(t)
+	repos, cal := newGoogleFakeCalendarService(t, mux)
 	host, conn := seedHostAndConnection(t, repos, models.CalendarProviderGoogle, "tok", "")
 
 	ctx := context.Background()
@@ -230,24 +210,16 @@ func TestGetBusyTimes_GroupsCallsByConnection(t *testing.T) {
 // list-sync behaviour: existing calendars get their metadata refreshed, new
 // calendars are created, and calendars that disappear from Google are removed.
 func TestRefreshGoogleCalendarList_UpsertsAndDeletesMissing(t *testing.T) {
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/calendar/v3/users/me/calendarList", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"items":[
 			{"id":"work@example.com","summary":"Work","backgroundColor":"#378ADD","primary":true,"accessRole":"owner"},
 			{"id":"shared@example.com","summary":"Shared","backgroundColor":"#1D9E75","accessRole":"reader"}
 		]}`))
-	}))
-	defer mock.Close()
+	})
 
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = &mockTransport{base: origTransport, redirect: map[string]string{
-		"https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250": mock.URL + "/list",
-	}}
-	defer func() { http.DefaultTransport = origTransport }()
-	http.DefaultClient = &http.Client{Transport: http.DefaultTransport}
-	defer func() { http.DefaultClient = &http.Client{} }()
-
-	_, repos, cal := setupServiceTestDB(t)
+	repos, cal := newGoogleFakeCalendarService(t, mux)
 	_, conn := seedHostAndConnection(t, repos, models.CalendarProviderGoogle, "tok", "")
 
 	ctx := context.Background()
@@ -283,26 +255,6 @@ func TestRefreshGoogleCalendarList_UpsertsAndDeletesMissing(t *testing.T) {
 	if got["shared@example.com"].IsWritable {
 		t.Error("reader-role calendar must be marked is_writable=false")
 	}
-}
-
-// mockTransport rewrites outbound URLs that match its redirect map.
-type mockTransport struct {
-	base     http.RoundTripper
-	redirect map[string]string
-}
-
-func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if dst, ok := m.redirect[req.URL.String()]; ok {
-		newReq := req.Clone(req.Context())
-		newURL, err := newReq.URL.Parse(dst)
-		if err != nil {
-			return nil, err
-		}
-		newReq.URL = newURL
-		newReq.Host = newURL.Host
-		return m.base.RoundTrip(newReq)
-	}
-	return m.base.RoundTrip(req)
 }
 
 func readReqBody(r *http.Request) string {

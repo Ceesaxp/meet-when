@@ -11,10 +11,16 @@ import (
 	"github.com/meet-when/meet-when/internal/repository"
 )
 
+// calendarSyncNotifier is the notification dependency of CalendarSyncService.
+// *EmailService satisfies it; tests can substitute a recorder.
+type calendarSyncNotifier interface {
+	SendCalendarSyncFailed(ctx context.Context, host *models.Host, calendarName, errMsg string)
+}
+
 // CalendarSyncService handles background calendar synchronization
 type CalendarSyncService struct {
 	calendar     *CalendarService
-	email        *EmailService
+	email        calendarSyncNotifier
 	repos        *repository.Repositories
 	interval     time.Duration
 	relistEvery  time.Duration
