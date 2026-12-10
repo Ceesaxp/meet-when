@@ -262,7 +262,7 @@ func (h *DashboardHandler) RefreshCalendarSync(w http.ResponseWriter, r *http.Re
 
 	if r.Header.Get("HX-Request") == "true" {
 		conn, calErr := h.handlers.services.Calendar.GetCalendar(r.Context(), connectionID)
-		if calErr != nil || conn == nil {
+		if calErr != nil || conn == nil || conn.HostID != host.Host.ID {
 			http.Error(w, "Calendar not found", http.StatusNotFound)
 			return
 		}

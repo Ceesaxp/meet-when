@@ -90,3 +90,34 @@ func TestRefreshCalendarSync_HTMXTransientShouldShowNoticeAndKeepStatus(t *testi
 		t.Errorf("want status left synced, got %s %q", got.SyncStatus, got.SyncError)
 	}
 }
+
+func TestRefreshCalendarSync_HTMXShouldNotRenderAnotherHostsConnection(t *testing.T) {
+	_, repos, cleanup := setupTestDatabase(t)
+	defer cleanup()
+	host, _ := seedDashboardCalendarFixture(t, repos)
+	other, _ := seedDashboardCalendarFixture(t, repos)
+	h := createTestHandlers(t, repos)
+	loadTestPartial(t, h, "calendar_card_partial.html")
+
+	ctx := context.Background()
+	foreign := &models.CalendarConnection{
+		ID: uuid.New().String(), HostID: other.Host.ID, Provider: models.CalendarProviderGoogle,
+		Name: "victim-secret@example.com", SyncStatus: models.CalendarSyncStatusSynced,
+		CreatedAt: models.Now(), UpdatedAt: models.Now(),
+	}
+	if err := repos.Calendar.Create(ctx, foreign); err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+
+	req := pathValueRequest(http.MethodPost, "/dashboard/calendars/"+foreign.ID+"/refresh", "id", foreign.ID, "", host)
+	req.Header.Set("HX-Request", "true")
+	w := httptest.NewRecorder()
+	h.Dashboard.RefreshCalendarSync(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("want 404 for another host's connection, got %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), foreign.Name) {
+		t.Errorf("response leaked another host's connection name:\n%s", w.Body.String())
+	}
+}
